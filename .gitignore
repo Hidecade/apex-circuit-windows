@@ -1,0 +1,11 @@
+*
+!*/
+!*.cpp
+!*.h
+!*.inc
+!/.gitignore
+!/README.md
+!/build.cmd
+!/Legal/RuntimeNotices/*.txt
+/dist/
+ApexAssets/
