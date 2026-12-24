@@ -39,6 +39,6 @@ Mac版はアクセス権のある開発者向けに、別の非公開リポジ�
     gh repo clone Hidecade/apex-circuit-mac
     cd apex-circuit-mac
     ./build-mac.command
-    open "Build/Build/Products/Release-maccatalyst/APEX CIRCUIT.app"
+    open "$HOME/Library/Developer/Xcode/DerivedData/Hidecade-ApexCircuit-Mac/Build/Products/Release-maccatalyst/APEX CIRCUIT.app"
 
 初回は非公開リリースから実行用素材を取得し、チェックサムを確認して展開します。非公開リポジトリへのアクセス権が必要です。素材はこの公開リポジトリに追加しないでください。
