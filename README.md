@@ -30,3 +30,15 @@ Windows 10 / 11 x64 で APEX-Windows-140.zip を展開し、ApexAssets と Runti
 - Mac 上で Windows x64 向けクロスビルドと共通ロジックのテストを実施。Windows 実機の描画、音声、入力は要確認です。Apple 版の Metal UI や G923 のフォースフィードバックは移植対象外です。
 
 第三者コードの表示と利用条件は Legal/RuntimeNotices を参照してください。独自コードと非公開素材について、この公開による追加のライセンス許諾はありません。
+
+## Mac版をビルドする
+
+Mac版はアクセス権のある開発者向けに、別の非公開リポジトリで管理しています。Apple Silicon Mac に Xcode と GitHub CLI を入れ、Xcode の初期設定を済ませてからターミナルで実行します。
+
+    gh auth login
+    gh repo clone Hidecade/apex-circuit-mac
+    cd apex-circuit-mac
+    ./build-mac.command
+    open "Build/Build/Products/Release-maccatalyst/APEX CIRCUIT.app"
+
+初回は非公開リリースから実行用素材を取得し、チェックサムを確認して展開します。非公開リポジトリへのアクセス権が必要です。素材はこの公開リポジトリに追加しないでください。
