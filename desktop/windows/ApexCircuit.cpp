@@ -5332,8 +5332,13 @@ void drawGateLabels(int player){
     glPopAttrib();uiHorizontalScale=horizontal;
 }
 
-HFONT japaneseFont=nullptr;std::map<wchar_t,GLuint> japaneseGlyphs;
-void clearJapaneseFont(){for(auto glyph:japaneseGlyphs)glDeleteLists(glyph.second,1);japaneseGlyphs.clear();if(japaneseFont){DeleteObject(japaneseFont);japaneseFont=nullptr;}}
+// Fixed menu phrases share resolution-independent masks across both viewports.
+struct MenuPhrase {GLuint texture=0;int w=0,h=0;};
+std::map<std::wstring,MenuPhrase> phrases;
+void clearJapaneseFont(){
+    for(auto& [key,v]:phrases)glDeleteTextures(1,&v.texture);
+    phrases.clear();
+}
 int fontCanvasWidth=0;
 void resizeFonts(int canvasWidth=1280){
     uiHorizontalScale=double(viewHeight)*canvasWidth/(720.0*std::max(1,viewWidth));
@@ -5341,7 +5346,6 @@ void resizeFonts(int canvasWidth=1280){
     if(fontWidth==viewWidth&&fontHeight==viewHeight&&fontCanvasWidth==canvasWidth)return;
     fontCanvasWidth=canvasWidth;
     fontWidth=viewWidth;fontHeight=viewHeight;
-    clearJapaneseFont();
     for(int i=0;i<3;i++){
         if(fonts[i])glDeleteLists(fonts[i],128);
         int h=i==0?18:i==1?24:42;
@@ -5354,11 +5358,51 @@ double fittedTextHeight(const std::string&s,double height,double width){return h
 void fittedLabel(double x,double y,const std::string&s,double width,int size=0,RGB c={1,1,1}){
     double h=fittedTextHeight(s,size==0?14:size==1?20:34,width);arcadeText(x,y-h,s,h,c);
 }
-void japaneseLabel(double x,double y,const std::wstring&s,RGB c){
-    if(!japaneseFont)japaneseFont=CreateFontW(-std::max(14,24*viewHeight/720),std::max(10,24*viewWidth/1280),0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_TT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,FF_DONTCARE,L"Yu Gothic");
-    auto old=SelectObject(dc,japaneseFont);
-    for(wchar_t ch:s)if(!japaneseGlyphs.count(ch)){GLuint list=glGenLists(1);wglUseFontBitmapsW(dc,ch,1,list);japaneseGlyphs[ch]=list;}
-    SelectObject(dc,old);color(c);glRasterPos2d(x,y);for(wchar_t ch:s)glCallList(japaneseGlyphs[ch]);
+void jp(double cx,double cy,const std::wstring& text,double size=17,double limit=1160,RGB tint={.96f,.98f,1}){
+    if(text.empty())return;
+    glPushAttrib(GL_ENABLE_BIT|GL_TEXTURE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT);
+    glDisable(GL_ALPHA_TEST);glDisable(GL_CULL_FACE);glEnable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);
+    auto& v=phrases[text];
+    if(!v.texture){
+        HDC mem=CreateCompatibleDC(nullptr);
+        HFONT font=CreateFontW(-36,0,0,0,FW_BOLD,0,0,0,SHIFTJIS_CHARSET,OUT_TT_PRECIS,
+                               CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Meiryo");
+        auto old=SelectObject(mem,font);
+        SIZE extent{};GetTextExtentPoint32W(mem,text.c_str(),int(text.size()),&extent);
+        v.w=(extent.cx+7)&~3;v.h=extent.cy+4;
+        BITMAPINFO info{};auto& h=info.bmiHeader;
+        h.biSize=sizeof(h);h.biWidth=v.w;h.biHeight=-v.h;h.biPlanes=1;h.biBitCount=32;
+        void* pixels=nullptr;
+        HBITMAP bmp=CreateDIBSection(mem,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        if(bmp){
+            auto prev=SelectObject(mem,bmp);
+            PatBlt(mem,0,0,v.w,v.h,BLACKNESS);SetBkColor(mem,0);SetTextColor(mem,0xffffff);
+            TextOutW(mem,2,2,text.c_str(),int(text.size()));GdiFlush();
+            std::vector<unsigned char> mask(v.w*v.h);
+            for(size_t i=0;i<mask.size();++i)mask[i]=static_cast<unsigned char*>(pixels)[4*i];
+            SelectObject(mem,prev);DeleteObject(bmp);
+            glGenTextures(1,&v.texture);glBindTexture(GL_TEXTURE_2D,v.texture);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_ALPHA,v.w,v.h,0,GL_ALPHA,GL_UNSIGNED_BYTE,mask.data());
+        }
+        SelectObject(mem,old);DeleteObject(font);DeleteDC(mem);
+        if(!v.texture){glPopAttrib();return;}
+    }
+    glBindTexture(GL_TEXTURE_2D,v.texture);
+    double scale=std::min(size/36.,limit/v.w),w=v.w*scale,h=v.h*scale,x=cx-w/2;
+    auto draw=[&](double y){
+        glBegin(GL_QUADS);
+        glTexCoord2f(0,0);glVertex2d(x,y);glTexCoord2f(1,0);glVertex2d(x+w,y);
+        glTexCoord2f(1,1);glVertex2d(x+w,y+h);glTexCoord2f(0,1);glVertex2d(x,y+h);
+        glEnd();
+    };
+    glColor4f(0,0,0,.85f);draw(cy-h/2+1.3);color(tint);draw(cy-h/2);
+    glPopAttrib();
 }
 void panel(double x,double y,double w,double h){glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glColor4f(.015f,.035f,.18f,.77f);glBegin(GL_QUADS);glVertex2d(x,y);glVertex2d(x+w,y);glVertex2d(x+w,y+h);glVertex2d(x,y+h);glEnd();glDisable(GL_BLEND);color({.85f,.91f,1});glBegin(GL_LINE_LOOP);glVertex2d(x,y);glVertex2d(x+w,y);glVertex2d(x+w,y+h);glVertex2d(x,y+h);glEnd();}
 std::string number(double n,int decimals=0){std::ostringstream out;out<<std::fixed<<std::setprecision(decimals)<<n;return out.str();}
@@ -5434,7 +5478,7 @@ void selectionCourse3D(const Track&t,int x,int y,int w,int h,bool active){
 constexpr double soundtrackBarX=145,soundtrackBarY=590,soundtrackBarWidth=990,soundtrackBarHeight=14;
 void soundtrackUI(){
  panel(105,65,1070,600);arcadeText(145,88,"APEX CIRCUIT / SOUNDTRACK",29,{.25f,.9f,1});
- arcadeText(145,133,"SELECT A TRACK",15,{.65f,.8f,.85f});
+ jp(640,142,L"曲を選んで試聴できます。上下で選曲、下のボタンで再生位置を変更できます。");
  auto items=backgroundMusic.soundtrackItems();for(size_t slot=0;slot<items.size();slot++){int i=items[slot];double x=145+(slot/9)*500,y=175+(slot%9)*41;bool selected=i==backgroundMusic.soundtrackIndex;
   arcadeText(x,y,std::to_string(slot+1)+"  "+BackgroundMusic::soundtrackName(i),16,selected?RGB{1,.86f,.3f}:RGB{.8f,.89f,.95f});
  }
@@ -5471,7 +5515,7 @@ void soundtrackUI(){
   bar(head-1,centerY-8,2,16);
  }
  glEnd();glDisable(GL_BLEND);
- arcadeText(145,623,"TRACK   UP / DOWN         PLAY / PAUSE                 SEEK   PGUP / PGDN                BACK",14,{.65f,.8f,.85f});
+ jp(640,632,L"↑ ↓　選曲　　　　　再生・一時停止　　　　　Page Up / Down　曲内移動　　　　　戻る");
 }
 void toggleLighting(int row){
     if(row==4)environmentMapEnabled=!environmentMapEnabled;
@@ -5504,7 +5548,13 @@ void settingsUI(){
     arcadeCenter(691,554,"SPLIT",16,dualRequested?muted:gold);
     arcadeCenter(880,554,"DUAL FHD",16,dualRequested?gold:muted);
     const bool available=!windowed&&GetSystemMetrics(SM_CMONITORS)>1;
-    arcadeCenter(640,584,dualRequested?(available?"P1 MAIN  /  P2 SECOND  /  1920 x 1080 EACH":"SPLIT ACTIVE  /  FULLSCREEN + 2 DISPLAYS REQUIRED"):"UP / DOWN   SELECT      LEFT / RIGHT   CHANGE",12,text);
+    static const wchar_t* help[]={L"",L"音楽の音量を調整します。バーをドラッグしても変更できます。",
+        L"砂漠コースの画質です。動きが重いときは LOW（低画質）を選んでください。",
+        L"設定を閉じて前の画面に戻ります。",L"車体に周囲の景色を映します。動きが重いときは OFF にしてください。",
+        L"コースの建物や木が落とす影を表示します。",L"２人対戦の表示を、１画面の分割と２台のフルHDモニターから選びます。",
+        L"１Ｐをマウスで運転します。左右に動かして操舵、左ボタンで加速、右でブレーキ。"};
+    jp(640,177,help[settingsFocus],18,750);
+    jp(640,590,dualRequested?(available?L"１Ｐはメイン画面、２Ｐはサブ画面に表示します（各 1920 × 1080）。":L"現在は画面分割です。２画面で遊ぶにはモニター２台と全画面表示が必要です。"):L"↑ ↓ で項目を選択　　← → で変更　　BACK で戻る",15,755);
     panel(460,610,360,44);arcadeCenter(640,621,"BACK",20,settingsFocus==3?gold:text);
 }
 void optionsUI(){
@@ -5527,12 +5577,14 @@ void optionsUI(){
     button(250,"<  PROFILE "+std::to_string(modelViewer.profile+1)+" / 114  >");
     button(310,modelViewer.playing?"PAUSE PREVIEW":"REPLAY PREVIEW");button(370,"ZOOM +");button(430,"ZOOM -");button(490,"RESET VIEW");button(550,"BACK");
     arcadeText(80,615,carNames[modelViewer.kind],21,{1,.86f,.35f});
+    jp(790,628,L"ドラッグで回転　ZOOM で拡大・縮小　RESET VIEW で視点を戻す",16,750);
     if(modelViewer.mode&&!vr::tables.crashReady)arcadeText(80,580,"CRASH DATA UNAVAILABLE - LOAD LOCAL HANDLING TABLES",15,{1,.6f,.3f});
     else if(modelViewer.mode)arcadeText(80,580,modelViewer.playing?"PLAYING": "STOPPED",15,{.8f,.88f,1});
 }
 void selectionUI(){
     bool cars=setupPage==SetupPage::Car;panel(100,120,1080,540);
     label(150,170,cars?"SELECT CAR / PLAYER "+std::to_string(choosingPlayer+1):practiceSelected?"PRACTICE / SELECT COURSE":"SELECT COURSE",2);
+    jp(640,201,cars?L"左右で車を選んで決定してください。":practiceSelected?L"左右で練習するコースを選んでください。":L"左右でコースを選び、上下で周回数を変更します。",18);
     static const std::array<Track,maxCourseCount> maps{{Track(0),Track(1),Track(2),Track(3),Track(4),Track(5),Track(6)}};
     const char* levels[]={"BEGINNER","BEGINNER","INTERMEDIATE","","ADVANCED","SPECIAL","CLUB ERA CIRCUIT"};
     auto ids=selectionCourses();auto selected=std::find(ids.begin(),ids.end(),courseChoice);
@@ -6215,8 +6267,18 @@ void draw(){
         print(x+20-arcadeWidth(shortcuts[i],10)/2,682,shortcuts[i],10,white);
         print(x+45,682,hot&&exiting?"QUIT?":names[i],11,hot?white:silver);
     }
-    const char* hint=exiting?"CONFIRM EXIT     /     BACK TO CANCEL":tool<0?"DOWN   MORE     /     ENTER OR A   SELECT":"UP   MAIN MENU     /     ENTER OR A   SELECT";
-    print(640-arcadeWidth(hint,10)/2,640,hint,10,silver);
+    static const wchar_t* mainHelp[]={
+        L"通常レース　車とコースを選んで走ります。人数を変えるには ↓ で下のメニューへ。",
+        L"家族大会　１人でも２人でも予選に挑戦できます。予選タイムでチームを決めて対戦します。",
+        L"設定　画質や音量、マウス操作、２人対戦の画面表示を変更します。"};
+    static const wchar_t* toolHelp[]={
+        L"プレイ人数　通常レースを１人で走るか、２人で対戦するかを選びます。",
+        L"音楽　ゲーム内の曲を選んで試聴できます。",L"ハンドル設定　接続を確認し、ハンドルとペダルの動きを調整します。",
+        L"ガレージ　車を拡大して眺めたり、衝突やスピンの動きを確認したりできます。",
+        L"ピット　車を切り替えてピットの様子を見られます。",L"表彰台　レース後の表彰シーンを再生します。",
+        L"終了　ゲームを閉じます。"};
+    band(0,630,1280,28,black,black,.78f,.78f);
+    jp(640,644,exiting?L"ゲームを終了しますか？　もう一度決定で終了　／　戻るでキャンセル":tool<0?mainHelp[selected]:toolHelp[tool],17);
     glPopAttrib();
 }
 }
@@ -6636,7 +6698,7 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
     }else if(title&&setupPage!=SetupPage::Title){selectionUI();
     }else if(titlePitPreview){
         arcadeCenter(640,30,"PIT PREVIEW",30,{.85f,.95f,1});
-        arcadeCenter(640,675,"ENTER: NEXT CAR  /  ESC: BACK",16,{.85f,.95f,1});
+        jp(640,684,L"Enter で次の車へ　　Esc で戻る");
     }else if(title){
         // One wide 3D camera, with independent 1280x720 title artwork per display.
         const double previousScale=uiHorizontalScale;
@@ -6693,14 +6755,24 @@ void wheelPanel(){
             else if(s.online)arcadeText(x+22,445,(s.previous&16)?"SHIFT UP":(s.previous&32)?"SHIFT DOWN":"READY",12,green);
         }
         if(wheels.editing>=0){
-            const char* prompts[]={"CENTER WHEEL AND RELEASE PEDALS","TURN RIGHT TO DESIRED FULL LOCK","CENTER WHEEL AND PRESS FULL THROTTLE","RELEASE THROTTLE AND PRESS FULL BRAKE"};
-            arcadeText(105,507,"P"+std::to_string(wheels.editing+1)+"   "+prompts[wheels.step],18,gold);
-            arcadeText(105,606,"ENTER / A    CONFIRM                         ESC / B    CANCEL",16,dim);
+            const wchar_t* prompts[]={L"ハンドルを中央に戻し、両ペダルから足を離してください。",L"右に最大まで切ったときの位置に合わせてください。",L"ハンドルを中央に戻し、アクセルを最後まで踏んでください。",L"アクセルを離し、ブレーキを最後まで踏んでください。"};
+            jp(640,516,std::to_wstring(wheels.editing+1)+L"Ｐ　"+prompts[wheels.step],20,1050,gold);
+            jp(640,614,L"Enter / A で決定　　　Esc / B でキャンセル");
         }else{
-            arcadeText(105,507,"F7 / X   SWAP              R / LB   RESCAN              Y   AT / MT",17,cyan);
-            arcadeText(105,606,race.phase==Phase::Title&&setupPage==SetupPage::Title?"1 / 2   PLAYERS           A   CALIBRATE          START / F8   SAVE AND CLOSE":"A   CALIBRATE                                START / F8   SAVE AND CLOSE",16,dim);
+            jp(640,516,L"F7 / X　１Ｐと２Ｐを交換　　　R / LB　再検索　　　Y　オートマ・マニュアル切替");
+            jp(640,614,L"F5 で１Ｐを調整　　F6 で２Ｐを調整　　A で調整開始　　START / F8 で保存して閉じる");
         }
-        arcadeText(105,556,wheels.notice.empty()?"G923    RIGHT PADDLE UP    LEFT PADDLE DOWN":wheels.notice,15,gold);
+        static const std::map<std::string,const wchar_t*> messages={
+            {"",L"右パドルでシフトアップ、左パドルでシフトダウン"},
+            {"SAVE FAILED - SESSION ONLY",L"保存できませんでした。今回のみ有効です。"},{"DIRECTINPUT UNAVAILABLE",L"DirectInput が利用できません。"},
+            {"USB SCAN FAILED",L"USB機器を検索できませんでした。"},{"SCAN COMPLETE",L"検索が完了しました。"},{"NO WHEEL DETECTED",L"ハンドルが見つかりません。"},
+            {"CANCELLED",L"調整を中止しました。"},{"SCANNING USB",L"USB機器を検索しています。"},{"CONNECT WHEEL FIRST",L"ハンドルを接続してください。"},
+            {"WHEEL DISCONNECTED",L"ハンドルの接続が切れました。"},{"MOVE CONTROL FURTHER",L"もう少し大きく操作してください。"},
+            {"CENTER WHEEL AND RESTART SETUP",L"ハンドルを中央に戻し、最初から調整してください。"},{"RELEASE GAS AND PRESS BRAKE",L"アクセルを離してブレーキを踏んでください。"},
+            {"SAVED - RELEASE BOTH PEDALS",L"保存しました。両ペダルから足を離してください。"}};
+        auto msg=messages.find(wheels.notice);
+        if(msg!=messages.end())jp(640,565,msg->second,17,1050,gold);
+        else arcadeText(105,556,wheels.notice,15,gold);
     }
     glPopMatrix();glMatrixMode(GL_PROJECTION);glPopMatrix();glMatrixMode(GL_MODELVIEW);glPopAttrib();
 }
@@ -6734,8 +6806,8 @@ void pauseUI(){
             arcadeText(x+50,y+19,pauseNames[k],20,selected?ink:ice);
             arcadeCenter(x+387,y+22,shortcuts[k],15,selected?ink:ice);
         }
-        arcadeText(x+32,519,"UP / DOWN   SELECT",14,ice);
-        arcadeText(x+32,555,"ENTER   OK      ESC   TITLE",14,ice);
+        jp(x+228,526,pauseFocus==0?L"中断したところから再開します。":pauseFocus==1?L"このレースを最初からやり直します。":pauseFocus==2?L"画質や音量などを変更します。":L"レースを終了してタイトルに戻ります。",17,398);
+        jp(x+228,562,L"↑ ↓ で選択　Enter で決定　Esc でタイトルへ",15,396,ice);
     }
     glPopMatrix();glMatrixMode(GL_PROJECTION);glPopMatrix();glMatrixMode(GL_MODELVIEW);glPopAttrib();
 }

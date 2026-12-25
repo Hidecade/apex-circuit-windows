@@ -79,12 +79,23 @@ void ui(){
     const char* pages[]={"01   DRIVER ENTRY","02   QUALIFYING","DRIVING MODE","QUALIFYING RESULTS","LAP HISTORY","CONFIRM ENTRY","03   TEAM REVEAL","04   TEAM BATTLE","FINAL RESULTS","NEW EVENT"};
     arcadeCenter(996,44,pages[p],23,aqua);
     auto action=[&](int id,int col,int total,std::string label,RGB accent){
-        double w=1184./total;tile(id,48+w*col,592,w-8,57,accent);arcadeCenter(48+w*(col+.5)-4,611,label,16,id==g.focus?gold:ink);
+        static const std::map<std::string,const wchar_t*> names={
+            {"BEGIN QUALIFYING",L"予選に進む"},{"SELECT ALL",L"全員を選択"},{"TITLE",L"タイトルへ"},
+            {"START   /   1P",L"１人で予選開始"},{"START   /   2P",L"２人で予選開始"},{"RESULTS / LOCK IN",L"結果一覧・記録確定"},
+            {"NEW EVENT",L"新しい大会"},{"BACK",L"戻る"},{"DRIVER SELECT / ADD",L"選手を選ぶ・追加する"},{"TEAMS",L"チームを見る"},
+            {"LOCK BEST",L"最速記録を確定"},{"RETRY",L"再挑戦"},{"WITHDRAW",L"棄権"},{"LOCKED",L"確定済み"},
+            {"REJOIN",L"再参加"},{"WITHDRAWN",L"棄権済み"},{"MORE",L"次のページ"},{"CANCEL",L"キャンセル"},
+            {"CONFIRM",L"決定"},{"TEAM BATTLE",L"チーム戦へ"},{"QUALIFYING RESULTS",L"予選結果"}};
+        double w=1184./total,cx=48+w*(col+.5)-4;
+        tile(id,48+w*col,592,w-8,57,accent);
+        arcadeCenter(cx,601,label,14,id==g.focus?gold:ink);
+        auto it=names.find(label);
+        jp(cx,632,it==names.end()?L"対戦開始":it->second,16,w-20,id==g.focus?gold:ink);
     };
     auto caption=[&](std::string s){arcadeText(50,109,s,15,muted);};
     if(p==G::Roster||p==G::Grid){
         bool roster=p==G::Roster;
-        caption(roster?"SELECT 1 - 13 DRIVERS     /     "+std::to_string(g.count(1))+" ENTERED":"BEGINNER   /   3 LAPS    +    NO CONTACT    /    SELECT ONE OR TWO DRIVERS");
+        jp(640,116,roster?L"顔を選んで参加者を登録します（１～13人）。現在 "+std::to_wstring(g.count(1))+L" 人が参加予定です。":L"予選は初級コースを３周。車同士は接触しません。１人か２人を選んでスタートします。");
         for(int i=0;i<13;i++){
             int x=48+170*(i%7),y=144+216*(i/7);auto m=d[i];
             int seat=i==g.slot[0]?0:i==g.slot[1]?1:-1;
@@ -98,11 +109,11 @@ void ui(){
         if(roster){action(13,0,3,"BEGIN QUALIFYING",aqua);action(14,1,3,"SELECT ALL",muted);action(15,2,3,"TITLE",muted);}
         else{action(13,0,4,g.slot[1]>=0?"START   /   2P":"START   /   1P",aqua);action(14,1,4,"RESULTS / LOCK IN",gold);action(15,2,4,"NEW EVENT",muted);action(16,3,4,"TITLE",muted);}
     }else if(p==G::Skill){
-        caption("CHOOSE YOUR ASSIST    /    BEGINNER COURSE    /    3 LAPS");
+        jp(640,116,L"運転の補助を選んでください。予選は初級コースを３周します。");
         picture(g.chosen,510,146,120);arcadeText(650,210,g.names[g.chosen],23,ink);
         for(int i=0;i<2;i++){int x=138+516*i;tile(i,x,334,484,206,i?aqua:gold);pict(x+242,391,i);
             arcadeCenter(x+242,450,i?"BEGINNER":"PRO",25,i?aqua:gold);
-            arcadeCenter(x+242,498,i?"LIGHT BRAKE ASSIST":"NO BRAKE ASSIST",15,ink);}
+            jp(x+242,508,i?L"初心者向け　軽いブレーキ補助あり":L"上級者向け　ブレーキ補助なし",19,449,ink);}
         action(2,0,1,"BACK",muted);
     }else if(p==G::Results){
         for(auto [x,label]:{std::pair{67,"RANK"},{155,"DRIVER"},{460,"BEST LAP"},{665,"MODE"},{870,"RUNS"},{1020,"STATUS"}})arcadeText(x,109,label,14,muted);
@@ -158,6 +169,21 @@ void ui(){
         action(0,0,3,p==G::Reveal?"TEAM BATTLE":p==G::Final?"NEW EVENT":"RACE   "+std::to_string(g.round+1),gold);
         action(1,1,3,"QUALIFYING RESULTS",muted);action(2,2,3,"TITLE",muted);
     }
-    arcadeText(50,675,g.blocked?"SAVE FILE ERROR   /   READ ONLY":g.dirty?"SAVE FAILED":g.note.empty()?(p==G::Results?"SELECT A DRIVER   /   VIEW LAPS, RETRY, LOCK BEST OR WITHDRAW":p==G::Grid?"SELECT AGAIN TO REMOVE   /   + ADD TO JOIN   /   RESULTS TO LOCK BEST":"ARROWS   SELECT      ENTER   CONFIRM      ESC   BACK"):g.note,14,g.dirty||g.blocked?red:muted);
+    const wchar_t* help=L"方向キーで選択　　Enter で決定　　Esc で戻る";
+    if(p==G::Grid)help=L"もう一度選ぶと解除できます。＋ ADD で参加者を追加、結果一覧から最速記録を確定できます。";
+    if(p==G::Results)help=L"選手を選ぶと各周のタイムを確認できます。記録の確定、再挑戦、棄権もここから行えます。";
+    if(p==G::History)help=L"新しい記録から順に表示しています。予選の最速タイムは黄色で表示されます。";
+    if(p==G::Reveal)help=L"最速タイムをもとに２チームに分けました。予選タイムが近い選手同士で対戦します。";
+    if(p==G::Battle)help=L"３周で対戦します。１位は10点、２位は５点、最速ラップには１点が加算されます。";
+    if(p==G::Final)help=L"大会終了　赤チームと青チームの合計得点で勝敗が決まります。";
+    if(p==G::Confirm||p==G::Reset)
+        jp(640,413,p==G::Reset?L"現在の大会を保存して、参加者を選び直しますか？":g.offset?L"この選手は今回の大会を棄権しますか？":L"この最速タイムで予選を終了しますか？　確定すると再挑戦できません。",21);
+    if(g.note=="SELECT A DRIVER FIRST")help=L"先に走る選手を選んでください。";
+    if(g.note=="SELECT AT LEAST ONE DRIVER")help=L"参加者を１人以上選んでください。";
+    if(g.note=="CHOOSE AN OPEN DRIVER")help=L"予選を確定していない選手を選んでください。";
+    if(g.note=="SELECT A SEATED DRIVER TO REMOVE")help=L"選手を入れ替えるには、選択済みの顔を選んで解除してください。";
+    if(g.note=="COMPLETE THREE LAPS FIRST")help=L"記録を確定するには、まず予選を３周走り切ってください。";
+    if(g.note=="BEST SAVED   /   ADD A DRIVER OR REJOIN FOR TEAM BATTLE")help=L"記録を保存しました。チーム戦には選手の追加か再参加が必要です。";
+    jp(640,683,g.blocked?L"保存ファイルに問題があるため、読み取り専用です。":g.dirty?L"保存に失敗しました。":help,17,1170,g.dirty||g.blocked?red:ink);
 }
 }
