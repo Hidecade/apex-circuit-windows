@@ -4393,8 +4393,21 @@ void drawAuthoredPit(int kind,double time){
   if(wheel.gunVisible){PitMotion::shift(wheel.gun,{0,floor,0});glPushMatrix();glMultMatrixd(wheel.gun.m.data());box(0,-.5,0,1,1,1,{.25f,.28f,.30f});glPopMatrix();}
  }
  for(int i=0;i<2;i++){
-  if(nativePitCrew.loaded())drawNativePitCrew(nativePitCrew.jack(time,i,frame),floor,kind,8+i);else{for(auto&m:frame.actors[8+i])PitMotion::shift(m,{0,floor,0});drawVRPerson(3,53,0,{},0,true,nullptr,0,0,false,0,&team,0,nullptr,&frame.actors[8+i]);}
-  for(int part=0;part<3;part++){PitMotion::shift(frame.props[8+part*2+i],{0,floor,0});glPushMatrix();glMultMatrixd(frame.props[8+part*2+i].m.data());box(0,-.5,0,1,1,1,part==1?RGB{.8f,.025f,.035f}:RGB{.42f,.46f,.48f});glPopMatrix();}
+  bool gripBar=nativePitCrew.loaded()&&nativePitCrew.jointCount==66;
+  if(nativePitCrew.loaded()){
+   auto pose=nativePitCrew.jack(time,i,frame);
+   drawNativePitCrew(pose,floor,kind,8+i);
+   if(gripBar){
+    // Follow the final palm positions after the front jack clearing steps.
+    auto palm=[&](int wrist){return pose[wrist].point({})*.30+pose[wrist+13].point({})*.70+Vec{0,floor,0};};
+    Vec a=palm(11),b=palm(35),mid=(a+b)*.5;
+    Vec half=(b-a)*(.32/std::max(.001,length(b-a)));
+    Vec hinge=frame.props[10+i].point({0,0,i?-.5:.5})+Vec{0,floor,0};
+    beam(hinge,mid,.058,{.8f,.025f,.035f});
+    beam(mid-half,mid+half,.036,{.10f,.11f,.12f});
+   }
+  }else{for(auto&m:frame.actors[8+i])PitMotion::shift(m,{0,floor,0});drawVRPerson(3,53,0,{},0,true,nullptr,0,0,false,0,&team,0,nullptr,&frame.actors[8+i]);}
+  for(int part=0;part<3;part++){if(gripBar&&part==1)continue;PitMotion::shift(frame.props[8+part*2+i],{0,floor,0});glPushMatrix();glMultMatrixd(frame.props[8+part*2+i].m.data());box(0,-.5,0,1,1,1,part==1?RGB{.8f,.025f,.035f}:RGB{.42f,.46f,.48f});glPopMatrix();}
  }
  for(int i=0;i<3;i++)pitHostess({4.8+i,0,-4.8},time,i);
  if(nativePitCrew.loaded()&&nativePitCrew.actorCount>10)drawNativePitCrew(nativePitCrew.sample(10,time),floor,kind,10);

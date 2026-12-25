@@ -919,7 +919,9 @@ void main(){
         c*=1.+.48*grain+.32*grit+.12*worn;
     }else if(mode==9||mode==86){
         vec4 stones=texture(tex,p/1.24);
-        c=mix(texture(tex,p/5.6+.37).rgb,stones.rgb,.54)*(.98+.32*(stones.a-.5));
+        c=mix(texture(tex,p/5.6+.37).rgb,stones.rgb,.54)*(.98+.36*(stones.a-.5));
+        // Match the warm shoulder gravel before blending with the grass.
+        c*=vec3(.91,.88,.78);
     }else if(mode==3){
         vec3 blade=texture(tex,p/6.7).rgb;
         float field=noise2d(p*.074)+.54*noise2d(p*.21);
@@ -987,10 +989,6 @@ void main(){
     }
     float z=abs(eyePos.z);
     float visibility=fogType==0?1.:fogType==1?clamp((gl_Fog.end-z)*gl_Fog.scale,0.,1.):exp(-gl_Fog.density*gl_Fog.density*z*z);
-    if(mode==86||mode==9){
-        float luma=dot(c,vec3(.2126,.7152,.0722));
-        c=mix(c,vec3(luma),.32)*vec3(.961,1.,1.052);
-    }
     if(mode==32)visibility=1.;
     if(mode==83)visibility=.56*visibility+.44*exp(-.00098*z);
     if(mode!=26&&mode!=84){
