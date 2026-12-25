@@ -7,10 +7,15 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <wincodec.h>
+#include <chrono>
 #include <shellapi.h>
 #include <mmsystem.h>
 #include <xinput.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <GL/gl.h>
+#include <GL/glext.h>
 #include <GL/glu.h>
 #undef near
 #undef far
@@ -111,7 +116,9 @@ constexpr unsigned course3PitPavement=0x58000040u, course3PhotoAsphalt=0x5500004
 #include "../original/ReverseWarning.h"
 #include "../original/DrivingAssist.h"
 using namespace apex;
+#include "WindowsWheels.h"
 namespace {
+wheelio::Manager wheels;
 std::array<HeadingMapRotation,4> mapRotations;
 CountdownAudio countdownAudio;StartGridAudio startGridAudio;PrestartEngineAudio prestartEngineAudio;
 std::array<ReverseWarning,16> reverseWarnings;
@@ -136,6 +143,28 @@ Race race;std::array<CourseScene,maxCourseCount> courseScenes;bool forceProcedur
 std::array<CourseBoundarySafety,maxCourseCount> courseBoundarySafety;
 std::array<unsigned,maxCourseCount> boundarySafetyRevision{};
 bool boundarySafetyVisible=true; // Isolated capture comparison; never a saved option.
+// Edit the loaded mesh in place, after verifying the atlas sidecar. A shared
+// position gets the same displacement across UV seams and portal skirts.
+static void sculptCanyon(CourseScene& scene){
+    for(auto& t:scene.triangles){
+        const auto& name=scene.names[t.object];
+        bool ridge=name.ends_with("MOUNTAIN_SKYLINE");
+        bool cliff=name.find("POST_OASIS_CANYON")!=std::string::npos||
+            name.ends_with("TUNNEL_ROCK_MOUNTAIN")||name.starts_with("SEAM79_DESERT_TUNNEL_PORTAL");
+        bool dune=name=="RICH_DESERT_DUNES";
+        if(!ridge&&!cliff&&!dune)continue;
+        for(auto& v:t.vertices){
+            double x=v.x,z=v.z;
+            double r=sin(.048*x+.021*z)+.62*sin(.113*z-.077*x)+.36*cos(.28*x+.12*z);
+            if(dune)v.y+=float(clamp((v.y-8.)/22.,0.,1.)*(2.6*r+1.5*sin(.042*z)));
+            else{
+                double weight=clamp((v.y-(ridge?10.:24.))/(ridge?70.:28.),0.,1.);
+                double bench=sin(.32*v.y+.018*x-.03*z);
+                v.y+=float(weight*((ridge?12.:4.2)*r+2.1*bench));
+            }
+        }
+    }
+}
 bool loadCourseScenes(const std::filesystem::path&root,std::string&error){
     CoasterRide::Motion newCoasterMotion;
     auto coasterPath=root/"course-0.coaster";
@@ -153,8 +182,10 @@ bool loadCourseScenes(const std::filesystem::path&root,std::string&error){
     }
     std::array<PitLayout,maxCourseCount> layouts;
     for(int k=0;k<maxCourseCount;k++){if(k==3)continue;auto path=root/("course-"+std::to_string(k)+".pit");if(std::filesystem::exists(path)){std::ifstream in(path);if(!layouts[k].read(in)){error="Invalid pit layout: "+path.string();return false;}}}
-    std::array<CourseScene,maxCourseCount> next;for(int kind=0;kind<maxCourseCount;kind++){if(kind==3)continue;auto path=root/("course-"+std::to_string(kind)+".scene");std::error_code ec;bool exists=std::filesystem::exists(path,ec);if(ec){error="Cannot inspect background: "+path.string();return false;}if(!exists)continue;std::ifstream in(path,std::ios::binary);if(!next[kind].read(in,kind,error)){error=path.string()+": "+error;return false;}auto look=root/("course-"+std::to_string(kind)+".look");if(std::filesystem::exists(look)&&!next[kind].look.load(look,path,next[kind].triangles.size())){error="Invalid polished course material: "+look.string();return false;}}if(Track::authored[6].points.empty()!=!next[6].present){error="Incomplete Suzuka Renewal course";return false;}if(Track::authored[4].points.empty()!=!next[4].present){error="Kaze requires both course-4.track and course-4.scene";return false;}pitLayouts=layouts;parkRides.mounts=newFerrisMounts;parkRides.authoredMounts=authoredFerris;coasterRide.motion=std::move(newCoasterMotion);courseScenes=std::move(next);++coursePreviewRevision;nightScenery.prepare(courseScenes[4]);Track::kazePitLane=layouts[4].authored;Track::kazePitDivider=Track::kazePitLane&&std::find(courseScenes[4].names.begin(),courseScenes[4].names.end(),"KAZE_PIT_DIVIDER")!=courseScenes[4].names.end();Track::intermediatePitLane=layouts[1].authored&&std::find(courseScenes[1].names.begin(),courseScenes[1].names.end(),"APEX196_PIT_ROAD")!=courseScenes[1].names.end();Track::suzukaPitLane=layouts[2].authored&&std::find(courseScenes[2].names.begin(),courseScenes[2].names.end(),"APEX199_PIT_ROAD")!=courseScenes[2].names.end();for(int k=0;k<maxCourseCount;k++){groundSurfaces[k].prepare(courseScenes[k]);pitSurfaces[k].prepare(courseScenes[k]);curbContacts[k].prepare(courseScenes[k]);}if(courseScenes[2].present)groundSurfaces[2].configureTerrainLimits(Track(2));Track::beginnerPitLane=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n.rfind("RICH_PARK_PIT_LANE",0)==0;});Track::beginnerPitEntryGuide=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n=="APEX170_PIT_ENTRY_SEPARATOR";});Track::beginnerPitDivider=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n=="APEX59_PIT_WALL";});Track::beginnerInfield=std::find(courseScenes[0].names.begin(),courseScenes[0].names.end(),"APEX_PARK_INFIELD_EDGE_PAINT")!=courseScenes[0].names.end()||std::find(courseScenes[0].names.begin(),courseScenes[0].names.end(),"APEX_FIA_WHITE_TRACK_EDGE")!=courseScenes[0].names.end();Track::beginnerGrandPrix=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n.rfind("APEX223_",0)==0;});Track::intermediateDesert=std::any_of(courseScenes[1].names.begin(),courseScenes[1].names.end(),[](const std::string&n){return n.rfind("RICH_DESERT_PYRAMID_",0)==0;});
+    std::array<CourseScene,maxCourseCount> next;for(int kind=0;kind<maxCourseCount;kind++){if(kind==3)continue;auto path=root/("course-"+std::to_string(kind)+".scene");std::error_code ec;bool exists=std::filesystem::exists(path,ec);if(ec){error="Cannot inspect background: "+path.string();return false;}if(!exists)continue;std::ifstream in(path,std::ios::binary);if(!next[kind].read(in,kind,error)){error=path.string()+": "+error;return false;}auto look=root/("course-"+std::to_string(kind)+".look");if(std::filesystem::exists(look)&&!next[kind].look.load(look,path,next[kind].triangles.size())){error="Invalid polished course material: "+look.string();return false;}}if(Track::authored[6].points.empty()!=!next[6].present){error="Incomplete Suzuka Renewal course";return false;}if(Track::authored[4].points.empty()!=!next[4].present){error="Kaze requires both course-4.track and course-4.scene";return false;}sculptCanyon(next[1]);pitLayouts=layouts;parkRides.mounts=newFerrisMounts;parkRides.authoredMounts=authoredFerris;coasterRide.motion=std::move(newCoasterMotion);courseScenes=std::move(next);++coursePreviewRevision;nightScenery.prepare(courseScenes[4]);Track::kazePitLane=layouts[4].authored;Track::kazePitDivider=Track::kazePitLane&&std::find(courseScenes[4].names.begin(),courseScenes[4].names.end(),"KAZE_PIT_DIVIDER")!=courseScenes[4].names.end();Track::intermediatePitLane=layouts[1].authored&&std::find(courseScenes[1].names.begin(),courseScenes[1].names.end(),"APEX196_PIT_ROAD")!=courseScenes[1].names.end();Track::suzukaPitLane=layouts[2].authored&&std::find(courseScenes[2].names.begin(),courseScenes[2].names.end(),"APEX199_PIT_ROAD")!=courseScenes[2].names.end();for(int k=0;k<maxCourseCount;k++){groundSurfaces[k].prepare(courseScenes[k]);pitSurfaces[k].prepare(courseScenes[k]);curbContacts[k].prepare(courseScenes[k]);}if(courseScenes[2].present)groundSurfaces[2].configureTerrainLimits(Track(2));Track::beginnerPitLane=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n.rfind("RICH_PARK_PIT_LANE",0)==0;});Track::beginnerPitEntryGuide=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n=="APEX170_PIT_ENTRY_SEPARATOR";});Track::beginnerPitDivider=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n=="APEX59_PIT_WALL";});Track::beginnerInfield=std::find(courseScenes[0].names.begin(),courseScenes[0].names.end(),"APEX_PARK_INFIELD_EDGE_PAINT")!=courseScenes[0].names.end()||std::find(courseScenes[0].names.begin(),courseScenes[0].names.end(),"APEX_FIA_WHITE_TRACK_EDGE")!=courseScenes[0].names.end();Track::beginnerGrandPrix=std::any_of(courseScenes[0].names.begin(),courseScenes[0].names.end(),[](const std::string&n){return n.rfind("APEX223_",0)==0;});Track::intermediateDesert=std::any_of(courseScenes[1].names.begin(),courseScenes[1].names.end(),[](const std::string&n){return n.rfind("RICH_DESERT_PYRAMID_",0)==0;});
     kazeBridge.prepare(courseScenes[4]);
+    CourseBoundarySafety::configureAuthoredBarriers(Track(4),courseScenes[4],groundSurfaces[4],Track::kazeFaces);
+    CourseBoundarySafety::configureAuthoredBarriers(Track(6),courseScenes[6],groundSurfaces[6],Track::clubFaces);
     CourseBoundarySafety::configureBeginnerBarriers(Track(0),courseScenes[0],groundSurfaces[0]);
     CourseBoundarySafety::configureDesertDamBarriers(Track(1),courseScenes[1],groundSurfaces[1]);
     return true;
@@ -174,6 +205,20 @@ struct CarDamageLists {
 };
 std::array<CarDamageLists,carKindCount> carDamageLists;
 GLuint farCarLists[carKindCount][16][7]={};GLuint farShadowLists[carKindCount]={};
+double sceneLoad=0;
+// Count missed presentation deadlines once per pair, with slow recovery.
+struct DualBudget {
+    int debt=0,level=0;
+    void tick(bool active,double dt){
+        if(!active){debt=level=0;return;}
+        if(dt>=.1)return;
+        debt=std::clamp(debt+(dt>.020?18:-1),0,240);
+        if(debt>=144)level=2;
+        else if(debt>=54&&level==0)level=1;
+        else if(debt<=48&&level==2)level=1;
+        else if(!debt)level=0;
+    }
+} dualBudget;
 bool farVehicleLOD=true;Vec vehicleRenderEye;int vehicleRenderPlayer=0;
 std::array<Vec,carKindCount> carFootprint{};
 GLuint shadowLists[carKindCount][7]={};bool shadowStencil=false;
@@ -273,8 +318,19 @@ bool running=true,focused=true,paused=false,demo=false,windowed=false;int width=
 double secondsLimit=0,runTime=0,volume=.35,bgmVolume=.75,displayAspect=16.0/9;std::wstring capturePath;GLuint courseList=0,titlePitCourseList=0,tunnelFixtureList=0;bool buildingTitlePit=false;
 bool environmentMapEnabled=true,fixedCourseShadowsEnabled=true;
 std::filesystem::path userSettingsPath;
+bool dualRequested=true,displayChanged=true,dualDisplayActive=false,dualRendering=false;
+void chooseDual(bool enabled){
+    dualRequested=enabled;displayChanged=true;
+    if(userSettingsPath.empty())return;
+    auto file=userSettingsPath;file+=".display";
+    std::error_code ec;std::filesystem::create_directories(file.parent_path(),ec);
+    if(!ec)std::ofstream(file)<<(enabled?"dual-fhd":"split");
+}
 void saveUserSettings(){if(!userSettingsPath.empty())DisplayAudioSettings{toonRenderer.mode(),bgmVolume,backgroundMusic.raceMode,backgroundMusic.raceSong,drivingAssistVisible,environmentMapEnabled,fixedCourseShadowsEnabled,desertQualityIndex}.save(userSettingsPath);}
-void loadUserSettings(const std::filesystem::path&path){userSettingsPath=path;playerNames=PlayerNames{};auto names=path;names+=".players";playerNames.load(names);std::ifstream in(path);DisplayAudioSettings settings;fixedCourseShadowsEnabled=true;desertQualityIndex=1;if(settings.read(in)){toonRenderer.setMode(settings.renderMode);drivingAssistVisible=settings.guideVisible;environmentMapEnabled=settings.environmentMap;fixedCourseShadowsEnabled=settings.sceneryShadows;desertQualityIndex=settings.desertQuality;bgmVolume=settings.bgmVolume;backgroundMusic.configureCourse(race.track.kind);}}
+void loadUserSettings(const std::filesystem::path&path){userSettingsPath=path;
+    auto file=path;file+=".display";std::string layout;
+    if(std::ifstream(file)>>layout)dualRequested=layout!="split";
+    playerNames=PlayerNames{};auto names=path;names+=".players";playerNames.load(names);std::ifstream in(path);DisplayAudioSettings settings;fixedCourseShadowsEnabled=true;desertQualityIndex=1;if(settings.read(in)){toonRenderer.setMode(settings.renderMode);drivingAssistVisible=settings.guideVisible;environmentMapEnabled=settings.environmentMap;fixedCourseShadowsEnabled=settings.sceneryShadows;desertQualityIndex=settings.desertQuality;bgmVolume=settings.bgmVolume;backgroundMusic.configureCourse(race.track.kind);}}
 void changeBgmVolume(double value){bgmVolume=clamp(value,0,1);}
 double bgmMixGain(){return volume*.55*1.5*bgmVolume/.75;}
 std::wstring tourOutput;double nextTourCapture=0;int tourFrame=0;
@@ -297,7 +353,7 @@ double secondEngineThrottle=0;
 bool impactPreview=false,contactSparkPreview=false;
 bool oversteerPreview=false,brakeSmokePreview=false;
 bool exhaustPreview=false,wallPreview=false;
-bool tiresPreview=false;
+bool tiresPreview=false,scuffPreview=false;
 bool raisedVergePreview=false;
 bool offroadPreview=false,surfaceDrivePreview=false;int surfacePreview=-1;double surfacePreviewS=0,surfacePreviewD=0;
 bool setupRacePreview=false;
@@ -307,7 +363,9 @@ int localPlayers=1,secondCamera=1;bool secondCameraReady=false;double secondCame
 std::array<int,2> carChoices{};
 std::function<const char*(int)> linkedDriverLabel;
 std::function<int(int)> linkedCarNumber;
+#include "FamilyGP.h"
 const char* driverLabel(int car){
+ if(familyGP.live&&car>=0&&car<race.players)return familyGP.names[familyGP.slot[car]].c_str();
  if(car<0||car>=race.fieldSize())return "";
  if(race.party&&car>=cup.count)return "CPU";
  if(race.party&&car<cup.count){static const char* ids[]={"1P","2P","3P","4P"};return ids[car];}
@@ -319,8 +377,18 @@ const char* driverLabel(int car){
  if(count!=previousCount||kinds!=previousKinds||humans!=previousHumans){labels=PlayerNames::raceLabels(kinds,humans,count);previousKinds=kinds;previousHumans=humans;previousCount=count;}
  return labels[car].c_str();
 }
-enum class SetupPage {Title,Car,Course,Options,Settings,Soundtrack};
+enum class SetupPage {Title,Car,Course,Options,Settings,Soundtrack,Family};
 SetupPage setupPage=SetupPage::Title;int choosingPlayer=0,courseChoice=0;double selectionScrollProgress=0;
+int pauseFocus=0,pauseDriver=0;
+bool mouseDriving=false;
+struct MouseControls {
+    bool gas=false,brake=false;
+    double steer=0;
+} mouseInput;
+bool pauseSettings=false,pauseTest=false;
+void openPause(){
+    mouseInput={};paused=true;pauseFocus=pauseDriver=0;pauseSettings=false;
+}
 bool titleSettingsFocus=false,settingsBgmDragging=false;int settingsFocus=1;
 bool practiceSelected=false,titlePracticeFocus=false;int savedRaceCourse=0,savedRacePlayers=1;
 std::vector<int> selectionCourses(){return practiceSelected?Track::practiceCourseIds():Track::raceCourseIds();}
@@ -361,6 +429,7 @@ void cycleCamera(int player=0){
 }
 int viewX=0,viewY=0,viewWidth=1280,viewHeight=720,fontWidth=0,fontHeight=0;
 bool keys[256]={};
+double retryPad[2]{};
 using GetPad=DWORD(WINAPI*)(DWORD,XINPUT_STATE*);GetPad getPad=nullptr;using SetPad=DWORD(WINAPI*)(DWORD,XINPUT_VIBRATION*);SetPad setPad=nullptr;HMODULE xinput=nullptr;WORD padPrevious=0;
 WORD secondPadPrevious=0;
 struct RGB{float r,g,b;};
@@ -455,6 +524,320 @@ void litCourseVertex(const Track&track,double s,double d,double height,RGB base)
     color({float(c[0]),float(c[1]),float(c[2])});v(track.position(s,d*track.widthAt(s)/14)+Vec{0,height,0});
 }
 std::array<float,769> intermediateRoadUV;
+
+namespace courseTex {
+enum { Plain, Asphalt, Grass, Sand, Kerb, Rock, Gravel, Concrete, Sea, Bay, Sky, Crowd, Canopy, Animated, Relief, Clouds, Castle=16, Islands=23, Mesa, Stripe, Verge, TyreStack, TowerGlass, TowerWall, Workshop, PitStructure, Desert=32, Pond=Desert+64, Pier, Zinc, Brass, Tent, Garage, Upland, Kaze, Renewal=Kaze+22, Foliage=Renewal+10, Wood=Foliage+13, PalmLeaf, PalmTrunk, RidgeForest, RidgeStone, Total };
+GLuint id[Total]{};
+#include "ParkTrees.h"
+std::array<CourseScene,maxCourseCount> foliage;
+int bridgePreview=-1;
+bool bridgeReady=false;
+std::array<Vec,12> bridgeFeet{};
+GLuint visitorLists=0;
+int visitorGroup(const std::string& name){
+    if(name=="PARK_FOOTBRIDGE_VISITORS")return 0;
+    if(name=="CASTLE_BRIDGE_PARK_FOOTBRIDGE_VISITORS")return 1;
+    return -1;
+}
+struct Spectator {float x,y,z,w,h,u,v,r,b;};
+std::array<std::vector<Spectator>,maxCourseCount> audience;
+// The park export uses four boxes per visitor. Replace both groups only
+// when all twelve standing positions can be recovered from intact geometry.
+bool loadBridgeCrowd(const CourseScene& scene){
+    if(!scene.present)return false;
+    int faces[2]{};
+    Vec low[2]{},high[2]{};
+    for(const auto& t:scene.triangles){
+        int k=visitorGroup(scene.names[t.object]);
+        if(k<0)continue;
+        int n=faces[k]++;
+        if(n>=288)return false;
+        Vec& a=low[k];Vec& b=high[k];
+        if(n%48==0){
+            const auto& v=t.vertices[0];a=b=Vec{v.x,v.y,v.z};
+        }
+        for(auto& v:t.vertices){
+            a.x=std::min(a.x,double(v.x));b.x=std::max(b.x,double(v.x));
+            a.y=std::min(a.y,double(v.y));b.y=std::max(b.y,double(v.y));
+            a.z=std::min(a.z,double(v.z));b.z=std::max(b.z,double(v.z));
+        }
+        if(n%48!=47)continue;
+        double h=b.y-a.y;
+        if(h<=1.3||h>=2.1||b.x-a.x>=1.1||b.z-a.z>=1.1)return false;
+        int person=n/48;
+        bridgeFeet[k*6+person]={(a.x+b.x)*.5,a.y,(a.z+b.z)*.5+(person==3?.46:person==1&&k==1?.42:0.)};
+    }
+    if(faces[0]!=288||faces[1]!=288)return false;
+    return true;
+}
+void load(const std::filesystem::path& root){
+    if(_wgetenv(L"APEX_FLAT"))return;
+    const auto* ext=reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    GLfloat filtering=1;
+    if(ext&&std::strstr(ext,"texture_filter_anisotropic"))glGetFloatv(0x84FF,&filtering);
+    using Generate=void(APIENTRY*)(GLenum);
+    auto mip=reinterpret_cast<Generate>(wglGetProcAddress("glGenerateMipmap"));
+    glPushAttrib(GL_TEXTURE_BIT);
+    auto send=[&](int slot,int w,int h,const unsigned char* data){
+        glGenTextures(1,&id[slot]);glBindTexture(GL_TEXTURE_2D,id[slot]);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,mip?GL_LINEAR_MIPMAP_LINEAR:GL_LINEAR);
+        if(slot==PalmLeaf||(slot>=Foliage&&size_t(slot-Foliage)<foliage[0].names.size()&&foliage[0].names[slot-Foliage]=="palm-leaves")||slot==Foliage+1||slot==Foliage+2){
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        }
+        if(slot==Sky||slot==Bay||slot==Sea)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D,0,slot==Grass||slot==Verge||slot==Sand||slot==Gravel||slot==Rock||slot==Clouds||slot==Islands||slot==Crowd||slot==Animated||slot>=Foliage||slot==Desert+8||slot==Desert+63?GL_RGBA:GL_RGB,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,data);
+        if(slot==Rock||slot==RidgeForest||slot==RidgeStone||slot==Workshop||slot==Concrete||slot==TowerGlass||slot==Kerb||slot==Stripe||slot==Asphalt||slot==Relief||slot==Grass||slot==Castle+6){
+            GLint wrap=(slot==Castle+6||slot==Workshop)?GL_CLAMP_TO_EDGE:GL_MIRRORED_REPEAT;
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,wrap);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,wrap);
+        }
+        if(filtering>1&&mip&&(slot==Rock||slot==RidgeForest||slot==RidgeStone||slot==Asphalt||slot==Kerb||slot==Grass||slot==Relief||slot==Desert+10))
+            glTexParameterf(GL_TEXTURE_2D,0x84FE,std::min(filtering,4.f));
+        if(mip)mip(GL_TEXTURE_2D);
+    };
+    auto read=[&](int slot,const char* file){
+        std::ifstream in(root/file,std::ios::binary);char magic[8];uint32_t w,h;
+        if(!in.read(magic,8)||memcmp(magic,"APEXRGBA",8)||!in.read((char*)&w,4)||!in.read((char*)&h,4)||!w||!h||w>4096||h>4096)return;
+        std::vector<unsigned char> pixels(w*h*4);
+        if(!in.read((char*)pixels.data(),pixels.size()))return;
+        // Grade only leaf cutouts before mip generation. Leave trunk, shadow
+        // and opacity data intact. Shared foliage needs no extra draw pass.
+        std::string_view asset(file);
+        if(slot>=Foliage&&(asset.find("broadleaf")!=asset.npos||asset.find("conifer")!=asset.npos||
+            asset.find("leaves")!=asset.npos||asset.find("distant-")!=asset.npos)){
+            for(size_t i=0;i<pixels.size();i+=4){
+                // A common gain preserves the original leaf hue.
+                float light=std::clamp((pixels[i+1]-28.f)/85.f,0.f,1.f);
+                float gain=.61f+.39f*light*light*(3-2*light);
+                for(int j=0;j<3;++j)pixels[i+j]=static_cast<unsigned char>(pixels[i+j]*gain+.5f);
+            }
+        }
+        // Park palms use a dedicated copy so desert plants keep their palette.
+        if(slot==PalmLeaf){
+            for(size_t i=0;i<pixels.size();i+=4){
+                auto* c=pixels.data()+i;
+                float green=c[1];
+                c[0]=static_cast<unsigned char>(.53f*c[0]+.19f*green);
+                c[1]=static_cast<unsigned char>(.91f*green);
+                c[2]=static_cast<unsigned char>(.62f*c[2]+.22f*green);
+            }
+        }
+        if(slot==Grass||slot==Verge||slot==Sand||slot==Gravel||slot==Rock){
+            int gap=slot==Gravel?3:1;
+            auto luminance=[&](int x,int y){
+                auto p=pixels.data()+4*((y+int(h))%h*w+(x+int(w))%w);
+                return (p[0]+2*p[1]+p[2])*.25f;
+            };
+            for(int y=0;y<int(h);++y)for(int x=0;x<int(w);++x){
+                float a=luminance(x-gap,y)+luminance(x,y-gap),b=luminance(x+gap,y)+luminance(x,y+gap);
+                float pit=std::max(0.f,(a+b)*.25f-luminance(x,y));
+                pixels[4*(y*w+x)+3]=static_cast<unsigned char>(std::clamp(128.f+1.1f*(b-a)-1.276f*pit,0.f,255.f));
+            }
+        }
+        if(slot==Castle){
+            if(w!=1548||h!=1548)return;
+            for(int n=0;n<7;n++){
+                const int width=n==6?1024:512;
+                std::vector<unsigned char> tile(width*512*4);
+                for(int y=0;y<512;y++)std::memcpy(tile.data()+4*width*y,pixels.data()+4*((516*(n/3)+2+y)*w+516*(n%3)+2),4*width);
+                send(slot+n,width,512,tile.data());
+            }
+            // The park atlas packs a workshop next to the island strip.
+            // Isolate the bay before mip generation to keep its edges clean.
+            std::vector<unsigned char> bay(512*172*4);
+            for(int y=0;y<172;y++)std::memcpy(bay.data()+y*2048,pixels.data()+4*((1034+y)*w+1034),2048);
+            send(Workshop,512,172,bay.data());
+        }else send(slot,w,h,pixels.data());
+    };
+    read(Relief,"course-2-asphalt-relief.rgba");read(Clouds,"course-0-park-clouds.rgba");read(Islands,"course-0-park-islands.rgba");
+    read(Asphalt,"course-2-asphalt.rgba");read(Grass,"course-0-grass.rgba");
+    read(Stripe,"course-0-kerb-paint.rgba");read(Verge,"course-0-grass.rgba");
+    read(Kerb,"course-0-kerb-paint.rgba");read(Sand,"course-0-sand.rgba");
+    read(Gravel,"course-0-gravel.rgba");read(Rock,"course-0-rock.rgba");
+    read(TowerGlass,"course-2-tower-interior.rgba");
+    read(Concrete,"course-0-tower-concrete.rgba");read(Castle,"course-0-castle-atlas.rgba");
+    read(Sea,"course-0-park-sea.rgba");read(Bay,"course-4-bay.rgba");
+    read(Sky,"course-0-coast-sky.rgba");read(Crowd,"course-0-spectators.rgba");
+    read(RidgeForest,"course-2-canopy.rgba");read(RidgeStone,"course-2-roadcut.rgba");
+    read(Canopy,"course-0-canopy.rgba");
+    read(Garage,"course-2-garage.rgba");read(Upland,"course-2-roadside-grass.rgba");
+    read(Animated,"course-0-spectators-animated.rgba");
+    if(parkTrees.load(root,send)){
+        read(PalmLeaf,"course-0-palm-leaves.rgba");
+        read(PalmTrunk,"course-0-palm-bark.rgba");
+        std::printf("Park woodland: %zu trees, %zu palms\n",parkTrees.items.size(),parkTrees.palmCount);
+    }
+    for(int k:{0,6}){
+        std::ifstream file(root/("course-"+std::to_string(k)+".foliage"),std::ios::binary);
+        std::string error;
+        if(!foliage[k].read(file,k,error))continue;
+        const auto& names=foliage[k].names;
+        for(size_t i=0;i<names.size()&&i<13;i++){
+            if(names[i].find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos)continue;
+            if(!id[Foliage+i])read(Foliage+i,("course-0-"+names[i]+".rgba").c_str());
+        }
+    }
+    for(int k:{0,1,6}){
+        std::ifstream f(root/("course-"+std::to_string(k)+".spectators"));std::string tag;int n;
+        if(!(f>>tag>>n)||tag!="APXSPECT1"||n<0||n>20000)continue;
+        Spectator p;
+        while(n--&&f>>p.x>>p.y>>p.z>>p.w>>p.h>>p.u>>p.v>>p.r>>p.b){
+            if(k!=0){p.u=(n%8)/8.f;p.r=p.u+1/8.f;p.v=((n/8)%12)/12.f;p.b=p.v+1/12.f;}
+            audience[k].push_back(p);
+        }
+    }
+    // Kaze has six stepped seat slabs per stand, but no spectator sidecar.
+    // Use the same atlas and animation clock as the other courses.
+    if(courseScenes[4].present&&audience[4].empty()&&(id[Animated]||id[Crowd])){
+        const auto& scene=courseScenes[4];
+        std::map<std::pair<unsigned,float>,std::array<float,4>> rows;
+        for(const auto& tri:scene.triangles){
+            if(!scene.names[tri.object].starts_with("KAZE_SEATS_"))continue;
+            const auto& v=tri.vertices;
+            if(v[0].y!=v[1].y||v[0].y!=v[2].y)continue;
+            auto& r=rows.try_emplace({tri.object,v[0].y},std::array<float,4>{1e4f,-1e4f,1e4f,-1e4f}).first->second;
+            for(const auto& pt:v){
+                r[0]=std::min(r[0],pt.x);r[1]=std::max(r[1],pt.x);
+                r[2]=std::min(r[2],pt.z);r[3]=std::max(r[3],pt.z);
+            }
+        }
+        for(auto& [key,r]:rows){
+            const auto [object,y]=key;
+            if(rows.contains({object,y+.35f})||std::abs(y-std::round(y*2)*.5f)<.01f)continue;
+            for(int j=0;j<34;++j){
+                if(j==11||j==22)continue; // two aisles
+                unsigned seed=(unsigned(audience[4].size())+1)*2654435761u;
+                float h=1.20f+.23f*float((seed>>12)&255)/255.f;
+                float x=(r[0]+r[1])*.5f+.035f*(int(seed%7)-3);
+                float z=r[2]+(j+.5f)*(r[3]-r[2])/34.f;
+                float u=(seed%8)/8.f,b=((seed>>8)%12)/12.f;
+                audience[4].push_back({x,y+.02f,z,h,h,u,b+1/12.f,u+.125f,b});
+            }
+        }
+        if(secondsLimit>0)printf("Kaze indoor audience=%zu\n",audience[4].size());
+    }
+    bridgeReady=loadBridgeCrowd(courseScenes[0]);
+    if(secondsLimit>0)printf("Park bridge visitors=%d\n",bridgeReady?12:0);
+    std::ifstream in(root/"course-1-materials.rgba",std::ios::binary);
+    char magic[8];std::vector<unsigned char> tile(512*512*4);
+    if(in.read(magic,8)&&!memcmp(magic,"APXDSRT2",8)){
+        std::vector<unsigned char> panorama(4*1984*512);
+        int layer=0;
+        for(;layer<64&&in.read((char*)tile.data(),tile.size());++layer){
+            send(Desert+layer,512,512,tile.data());
+            if(layer>=58&&layer<=61)for(int y=0;y<512;y++)
+                std::memcpy(panorama.data()+4*(1984*y+496*(layer-58)),tile.data()+4*(512*y+8),496*4);
+        }
+        if(layer==64&&in.read((char*)intermediateRoadUV.data(),sizeof(intermediateRoadUV))&&
+            std::is_sorted(intermediateRoadUV.begin(),intermediateRoadUV.end())&&
+            std::all_of(intermediateRoadUV.begin(),intermediateRoadUV.end(),[](float v){return v>=0&&v<=1;})){
+            send(Mesa,1984,512,panorama.data());
+        }else{
+            glDeleteTextures(64,id+Desert);std::fill(id+Desert,id+Foliage,0);
+        }
+    }
+    glPopAttrib();
+    printf("Course textures: %d GPU images, GL error %x\n",int(std::count_if(id,id+Total,[](GLuint t){return t!=0;})),glGetError());
+}
+bool mountainTexturesReady(){return id[Rock]&&id[RidgeForest]&&id[RidgeStone]&&id[Clouds];}
+// Kaze rows run from x=-28 to -43. Light from the track falls off
+// under the roof, with slightly less spill at the two end walls.
+float hallLight(float x,float z){
+    float depth=float(clamp((-x-28.)/15.,0.,1.));
+    float edge=float(std::abs(std::remainder(z+45.f,46.f)));
+    return (.81f-.23f*depth)*(1.f-.13f*float(softStep((edge-15.f)/5.f)));
+}
+void spectators(int kind,Vec eye,Vec target){
+    GLuint texture=id[Animated]?id[Animated]:id[Crowd];
+    if(!texture||audience[kind].empty())return;
+    Vec d=target-eye;double len=std::hypot(d.x,d.z);if(len<.01)return;
+    Vec side{-d.z/len,0,d.x/len};
+    glPushAttrib(GL_ALL_ATTRIB_BITS);glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,texture);
+    glEnable(GL_ALPHA_TEST);glAlphaFunc(GL_GREATER,.48f);glDisable(GL_CULL_FACE);glColor3f(1,1,1);
+    glBegin(GL_QUADS);
+    for(size_t i=0;i<audience[kind].size();i++){
+        auto p=audience[kind][i];
+        Vec q{p.x,p.y,p.z},e=q-eye;
+        double d2=e.x*e.x+e.z*e.z;
+        if(e.x*d.x+e.z*d.z<0||d2>(kind==6?460*460:265*265)||(d2>245*245&&i%2))continue;
+        uint32_t seed=uint32_t(i+1)*0x9e3779b9u;
+        if(id[Animated]){
+            int row=int((seed>>16)%12);
+            int frame=int(parkRideTime*(6.4+.052*((seed>>10)&63))+((seed>>2)&255)/32.)%8;
+            p.u=frame/8.f;p.r=p.u+.125f;p.b=(11-row)/12.f;p.v=p.b+1/12.f;
+            if(kind==0)p.h*=.67f;
+            p.w=p.h;
+        }
+        float shade=kind==6?.94f-.22f*float(clamp(p.y/17.,0.,1.))+.041f*float(sin(i*2.39)):
+                    kind==0?.96f-.26f*float(clamp((p.y+1)/12.,0.,1.)):1.f;
+        int group=(uint32_t(i)*2654435761u)>>29;
+        glColor3f(kind==6&&group<3?.68f*shade:shade,kind==6&&group==5?.82f*shade:shade,shade*(kind==6&&group<3?1.25f:1.02f));
+        if(kind==4){
+            float lit=hallLight(p.x,p.z)*(.83f+.095f*float(std::sin(i*2.39)));
+            glColor3f(lit,lit*(group==5?.78f:.93f),lit*(group<3?1.09f:.87f));
+        }
+        Vec offset=Vec{-e.z,0,e.x}*(p.w*.5/std::sqrt(std::max(.001,d2)));
+        Vec a=q-offset,b=q+offset,up{0,p.h,0};
+        glTexCoord2f(p.u,p.b);v(a);glTexCoord2f(p.r,p.b);v(b);
+        glTexCoord2f(p.r,p.v);v(b+up);glTexCoord2f(p.u,p.v);v(a+up);
+    }
+    glEnd();glPopAttrib();
+}
+}
+#include "CourseEffects.h"
+// Five glazed viewing halls beneath the existing 44 m roofs. Draw the frame
+// and rear wall into depth, then composite glass over the seated spectators.
+static void drawKazeHalls(Vec eye){
+    if(race.track.kind!=4||courseTex::audience[4].empty()||forceProceduralScene)return;
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glDisable(GL_CULL_FACE);glDisable(GL_LIGHTING);glDisable(GL_TEXTURE_2D);
+    glDisable(GL_ALPHA_TEST);glDisable(GL_BLEND);glDepthMask(GL_TRUE);
+    auto panel=[](double x,double z,double X,double Z,double y,double Y){
+        glVertex3d(x,y,z);glVertex3d(X,y,Z);glVertex3d(X,Y,Z);glVertex3d(x,Y,z);
+    };
+    constexpr double front=-25.85,back=-47.5;
+    glBegin(GL_QUADS);
+    for(int i=0;i<5;++i){
+        double mid=-45.+46*i,lo=mid-20.5,hi=mid+20.5;
+        glColor3f(.094f,.118f,.15f);panel(back,lo,back,hi,5.,18.);
+        glColor3f(.18f,.215f,.26f);
+        panel(front,lo,front,hi,2.,6.25);
+        for(double end:{lo,hi})panel(front,end,back,end,2.,6.25);
+        glColor3f(.075f,.102f,.14f);
+        for(int k=0;k<=10;++k){
+            double z=lo+k*4.1;
+            panel(front+.025,z-.068,front+.025,z+.068,6.25,18.);
+        }
+        for(double end:{lo,hi})for(int k=0;k<=5;++k){
+            double x=front+(back-front)*k/5.;
+            panel(x-.08,end,x+.08,end,6.25,18.);
+        }
+        for(double y:{6.25,9.55,12.55,15.55,17.8}){
+            panel(front+.03,lo,front+.03,hi,y-.06,y+.06);
+            for(double end:{lo,hi})panel(front,end,back,end,y-.06,y+.06);
+        }
+        glColor3f(.98f,.85f,.64f);
+        panel(front,lo,front,hi,17.53,17.62);
+        for(double end:{lo,hi})panel(front,end,back,end,17.53,17.62);
+    }
+    glEnd();
+    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);
+    bool shaded=courseFX::program&&courseTex::id[courseTex::Bay];
+    if(shaded)courseFX::begin(62,courseTex::Bay,0,0,eye);
+    glColor4f(.22f,.39f,.55f,.25f);
+    glBegin(GL_QUADS);
+    for(int i=0;i<5;++i){
+        double mid=-45.+46*i,lo=mid-20.5,hi=mid+20.5;
+        if(eye.z<lo)panel(back,lo,front,lo,6.25,18.);
+        if(eye.z>hi)panel(front,hi,back,hi,6.25,18.);
+        if(eye.x>front)panel(front,lo,front,hi,6.25,18.);
+    }
+    glEnd();
+    if(shaded)courseFX::end();
+    glPopAttrib();
+}
 void litRoadQuad(const Track&track,double a,double b,double left,double right,double height,RGB base,
                  bool flip=false,bool curbRamp=false,bool canyonRoadUV=false){
     auto emit=[&](double along,double lateral){
@@ -462,7 +845,7 @@ void litRoadQuad(const Track&track,double a,double b,double left,double right,do
             const auto row=size_t(std::lround(clamp(along/track.step,0.,768.)));
             glTexCoord2f(float(.5+lateral*(63./896)),intermediateRoadUV[row]);
         }
-        if(track.kind==0)glTexCoord2f(float(along),float(lateral));
+        if(!canyonRoadUV)glTexCoord2f(float(along/6.),float(lateral/6.));
         if(curbRamp)glTexCoord2f(float(along/track.step),float((std::abs(lateral)-7.)/.7));
         // The outside bevel returns to the verge without changing the contact map.
         double lift=curbRamp?height*clamp(std::min((std::abs(lateral)-7.)/.59,(7.7-std::abs(lateral))/.11),0,1):height;
@@ -506,10 +889,10 @@ void buildTunnelFixtures(){
  const auto&t=race.track;if(t.kind!=1)return;
  glPushAttrib(GL_ENABLE_BIT);glDisable(GL_LIGHTING);glDisable(GL_CULL_FACE);
  for(int row=0;row<tunnelLampCount(t.size);row++)for(int side:{-1,1}){
-  double s=tunnelLampAlong(t.size,row);auto road=t.at(s);Vec pos=Track::positionAt(road,side*3.8)+Vec{0,8.78,0};
+  double s=tunnelLampAlong(t.size,row);auto road=t.at(s);Vec pos=Track::positionAt(road,side*3.8)+Vec{0,8.68,0};
   glPushMatrix();glTranslated(pos.x,pos.y,pos.z);glRotated(road.yaw*180/apex::pi,0,1,0);
   box(0,0,0,1.4,.19,1.3,{.16f,.18f,.19f});
-  box(0,-.12,0,1.15,.09,1.10,{1,.94f,.72f});
+  box(0,-.12,0,1.15,.09,2.25,{1,.94f,.72f});
   quad({-.57,-.125,-.54},{.57,-.125,-.54},{.57,-.125,.54},{-.57,-.125,.54},{1,.94f,.72f});
   glPopMatrix();
  }
@@ -568,6 +951,358 @@ void buildMountainTunnel(const Terrain&terrain){
 }
 // Compile subtle ten-metre asphalt bands into the existing road mesh.
 // Interpolate only on each original triangle: no raised overlay or road reshaping.
+
+// Store authored geometry once, preserving the original three draw passes.
+struct BackgroundBuffer {
+    courseFX::SunMap shadows;
+    struct Vertex { float uv[2],rgba[4],normal[3],xyz[3]; };
+    Vertex current{};
+    struct Batch {int slot,first,count;};
+    std::vector<Batch> batches[3];
+    int pass=-1,slot=0,desertTyreVertices=0;
+    courseTex::TreeDraw treeDraw;
+    int roadFirst=0,roadCount=0,roadMode=0;
+    void road(const Track& tr,int index,RGB paint){
+        if(!roadCount){roadFirst=int(data.size());roadMode=tr.kind==1?2:1;}
+        auto corner=[&](int row,int side){
+            double s=row*tr.step;
+            auto p=tr.position(s,side*tr.widthAt(s)*.5);
+            auto lit=tunnelSurface({paint.r,paint.g,paint.b},tr.kind==1?tunnelLighting(tr.size,s,side*7,0):TunnelLight{});
+            Vertex t{};
+            t.xyz[0]=p.x;t.xyz[1]=p.y;t.xyz[2]=p.z;
+            t.normal[1]=1;
+            for(int j=0;j<3;j++)t.rgba[j]=float(lit[j]);
+            t.rgba[3]=1;
+            if(tr.kind==1){
+                auto light=tunnelLighting(tr.size,s,side*7,0);
+                for(int j=0;j<3;j++)t.rgba[j]+=float(.17*light.interior+.27*light.lamp);
+            }
+            t.uv[0]=tr.kind==1?.5f+side*(63.f/128):float(s);
+            t.uv[1]=tr.kind==1?intermediateRoadUV[row]:float(side*7);
+            return t;
+        };
+        for(int side=-1;side<1;side++){
+            auto a=corner(index,side),b=corner(index+1,side),c=corner(index+1,side+1),d=corner(index,side+1);
+            data.insert(data.end(),{a,b,index%2?d:c,index%2?b:a,c,d});
+            roadCount+=6;
+        }
+    }
+    float gain=1,scale=0;
+    void material(int index,float brightness=1,float repeat=0){
+        slot=courseTex::id[index]?index:0;
+        gain=slot?brightness:1;scale=slot?repeat:0;
+    }
+    void emit(){
+        if(pass<0){data.push_back(current);return;}
+        auto& list=batches[pass];
+        if(list.empty()||list.back().slot!=slot)list.push_back({slot,int(data.size()),0});
+        ++list.back().count;
+        Vertex t=current;
+        if(scale>0){
+            t.uv[0]=(std::abs(t.normal[0])>.75?t.xyz[2]:t.xyz[0])/scale;
+            t.uv[1]=(std::abs(t.normal[1])>.6?t.xyz[2]:t.xyz[1])/scale;
+        }
+        for(int i=0;i<3;i++)t.rgba[i]*=gain;
+        data.push_back(t);
+    }
+    std::vector<Vertex> data;
+    GLint start[5]{};
+    GLsizei count[5]{};
+    GLuint id=0;
+    static constexpr GLenum target=0x8892;
+    using Buffers=void(APIENTRY*)(GLsizei,GLuint*);
+    using Bind=void(APIENTRY*)(GLenum,GLuint);
+    using Upload=void(APIENTRY*)(GLenum,ptrdiff_t,const void*,GLenum);
+    Buffers gen=nullptr,remove=nullptr;
+    Bind bind=nullptr;
+    Upload upload=nullptr;
+    void clear(){
+        shadows.clear();
+        if(id)remove(1,&id);
+        *this=BackgroundBuffer{};
+    }
+    bool init(){
+        gen=reinterpret_cast<Buffers>(wglGetProcAddress("glGenBuffers"));
+        remove=reinterpret_cast<Buffers>(wglGetProcAddress("glDeleteBuffers"));
+        bind=reinterpret_cast<Bind>(wglGetProcAddress("glBindBuffer"));
+        upload=reinterpret_cast<Upload>(wglGetProcAddress("glBufferData"));
+        return gen&&remove&&bind&&upload;
+    }
+    void groupOpaque(){
+        auto& groups=batches[0];
+        if(groups.size()<48)return;
+        std::stable_sort(groups.begin(),groups.end(),[](Batch a,Batch b){return a.slot<b.slot;});
+        std::vector<Vertex> sorted;
+        sorted.reserve(count[0]);
+        std::vector<Batch> compact;
+        for(auto b:groups){
+            if(compact.empty()||compact.back().slot!=b.slot)compact.push_back({b.slot,int(sorted.size())+start[0],0});
+            compact.back().count+=b.count;
+            sorted.insert(sorted.end(),data.begin()+b.first,data.begin()+b.first+b.count);
+        }
+        std::copy(sorted.begin(),sorted.end(),data.begin()+start[0]);
+        groups.swap(compact);
+    }
+    void draw(){
+        if(!id&&data.empty())return;
+        glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
+        glPushAttrib(GL_TEXTURE_BIT|GL_CURRENT_BIT|GL_LIGHTING_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_ENABLE_BIT|GL_POLYGON_BIT);
+        if(!id){
+            gen(1,&id);
+            bind(target,id);
+            upload(target,data.size()*sizeof(Vertex),data.data(),0x88E4);
+            std::vector<Vertex>().swap(data);
+        }else bind(target,id);
+        glShadeModel(GL_SMOOTH);
+        glInterleavedArrays(GL_T2F_C4F_N3F_V3F,sizeof(Vertex),nullptr);
+        int opaque=count[0];
+        for(auto& b:batches[0])if(b.slot>=courseTex::Foliage){opaque=b.first-start[0];break;}
+        // Village foliage shares atlas 63 with opaque masonry. Cut out its shadow too.
+        const bool canyon=race.track.kind==1;
+        courseFX::bake(shadows,start[0],opaque,daylightDirection,[&]{
+            if(race.track.kind==6){
+                // The fence is a cutout. Its carrier triangles must not cast a solid shadow.
+                int first=start[0],end=first+opaque;
+                for(auto b:batches[0]){
+                    if(b.first>=end)break;
+                    if(b.slot!=courseTex::Renewal+2)continue;
+                    if(b.first>first)glDrawArrays(GL_TRIANGLES,first,b.first-first);
+                    first=b.first+b.count;
+                }
+                if(end>first)glDrawArrays(GL_TRIANGLES,first,end-first);
+            }else if(canyon){
+                for(auto b:batches[0]){
+                    if(b.first>=start[0]+opaque)break;
+                    if(b.slot==courseTex::Stripe)continue; // wire cutouts must not cast solid walls
+                    if(b.slot==courseTex::Desert+63||b.slot==courseTex::Desert+8){
+                        glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[b.slot]);
+                        glEnable(GL_ALPHA_TEST);glAlphaFunc(GL_GEQUAL,b.slot==courseTex::Desert+63?.44f:.36f);
+                    }else{glDisable(GL_ALPHA_TEST);glDisable(GL_TEXTURE_2D);}
+                    glDrawArrays(GL_TRIANGLES,b.first,b.count);
+                }
+                glDisable(GL_ALPHA_TEST);glDisable(GL_TEXTURE_2D);
+            }
+            treeDraw.castShadows();
+            for(auto b:batches[0])if(b.slot>=courseTex::Foliage){
+                glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[b.slot]);
+                glEnable(GL_ALPHA_TEST);glAlphaFunc(GL_GREATER,.25f);
+                glDrawArrays(GL_TRIANGLES,b.first,b.count);
+            }
+        });
+        courseFX::sun=&shadows;
+        for(int pass=0;pass<3;pass++)if(count[pass]){
+            if(pass==1){glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);}
+            glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);
+            for(auto b:batches[pass]){
+                if(b.slot){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[b.slot]);}
+                else glDisable(GL_TEXTURE_2D);
+                const bool cutout=b.slot==courseTex::Desert+8||b.slot>=courseTex::Foliage||
+                                  (b.slot==courseTex::Desert+63&&!courseFX::program);
+                if(cutout){glEnable(GL_ALPHA_TEST);glAlphaFunc(GL_GEQUAL,b.slot==courseTex::Desert+63?.44f:b.slot==courseTex::Desert+8?.36f:.25f);}
+                using namespace courseTex;
+                int effect=b.slot==TyreStack?23:0;
+                if(courseFX::program){
+                    if(canyon&&b.slot==Concrete)effect=84;
+                    if(canyon&&b.slot==Stripe)effect=85;
+                    if(canyon&&b.slot==Desert+63)effect=38;
+                    // Keep the authored light and albedo atlas under the detail layers.
+                    if(canyon&&(b.slot==Desert+26||b.slot==Desert+27||b.slot==Desert+50))effect=82;
+                    if(canyon&&(b.slot==Desert+29||b.slot==Desert+30||b.slot==Desert+39||b.slot==Desert+43||
+                        (b.slot>=Desert+44&&b.slot<=Desert+49)))effect=83;
+                    if(race.track.kind==4){
+                        if(b.slot==Asphalt)effect=21;
+                        if(b.slot==Bay)effect=22;
+                    }
+                    if(race.track.kind==6){
+                        if(b.slot==Asphalt)effect=6;
+                        if(b.slot==Stripe)effect=8;
+                        if(b.slot==Gravel)effect=9;
+                        if(b.slot==Pond)effect=33;
+                        if(b.slot==Grass)effect=3;
+                        if(b.slot==Verge)effect=80;
+                        if(b.slot==Canopy)effect=81;
+                    }
+                    if(race.track.kind==0){
+                        if(b.slot==Grass)effect=4;
+                        if(b.slot==Asphalt)effect=30;
+                        if(b.slot==Sand)effect=31;
+                        if(b.slot==Sea)effect=32;
+                        if(b.slot==Pond)effect=33;
+                        if(b.slot==Pier)effect=34;
+                        if(b.slot==Zinc)effect=35;
+                        if(b.slot==Brass)effect=36;
+                        if(b.slot==Tent)effect=37;
+                        if(b.slot==Verge)effect=5;
+                        if(b.slot==Stripe)effect=8;
+                        if(b.slot==Gravel)effect=86;
+                    }
+                    if((race.track.kind==0||race.track.kind==6)&&b.slot==Kerb)effect=7;
+                }
+                if(b.slot>=Kaze&&b.slot<Foliage){
+                    const int part=b.slot-Kaze;
+                    effect=b.slot>=Renewal?70+b.slot-Renewal:40+part;
+                    const int image=effect==74?Asphalt:effect==79?TowerGlass:part==7?Garage:part==8||part==17?TowerGlass:part==12||part==21?RidgeForest:part==20?Upland:Concrete;
+                    courseFX::begin(effect,image,Grass,Clouds,vehicleRenderEye);
+                }else if(effect==32||effect==33||effect==36){
+                    courseFX::begin(effect,Clouds,Islands,Sea,vehicleRenderEye);
+                }else if(effect==34||effect==35||effect==37){
+                    courseFX::begin(effect,Concrete,0,0,vehicleRenderEye);
+                }else if(effect==82||effect==83){
+                    courseFX::begin(effect,b.slot,Sand,Gravel,vehicleRenderEye);
+                }else if(effect==81){
+                    courseFX::begin(effect,Concrete,0,0,vehicleRenderEye);
+                }else if(effect==80){
+                    courseFX::begin(effect,Asphalt,Relief,0,vehicleRenderEye);
+                }else if(effect==5||effect==9||effect==86||effect==3){
+                    courseFX::begin(effect,b.slot,Grass,Gravel,vehicleRenderEye);
+                }else if(b.slot==Rock&&race.track.kind==0&&courseFX::program&&mountainTexturesReady()){
+                    effect=29;
+                    courseFX::begin(effect,RidgeForest,RidgeStone,Rock,vehicleRenderEye);
+                }else if(b.slot==Workshop||b.slot==PitStructure){
+                    effect=b.slot==Workshop?27:28;
+                    courseFX::begin(effect,effect==27?Workshop:Concrete,0,0,vehicleRenderEye);
+                }else if(b.slot==TowerWall){
+                    effect=25;
+                    courseFX::begin(effect,Concrete,0,0,vehicleRenderEye);
+                }else if(b.slot==TowerGlass){
+                    effect=24;
+                    courseFX::begin(effect,Clouds,Islands,TowerGlass,vehicleRenderEye);
+                }else if(effect)courseFX::begin(effect,b.slot,(effect==6||effect==21||effect==30)?Relief:Asphalt,0,vehicleRenderEye);
+                glDrawArrays(GL_TRIANGLES,b.first,b.count);
+                if(effect)courseFX::end();
+                if(cutout)glDisable(GL_ALPHA_TEST);
+            }
+            if(pass==0)treeDraw.render(vehicleRenderEye,[](bool bind){
+                if(!courseFX::program)return;
+                if(bind)courseFX::begin(26,courseTex::Wood,0,0,vehicleRenderEye);
+                else courseFX::end();
+            });
+            glDisable(GL_TEXTURE_2D);
+            if(pass==1){glDisable(GL_BLEND);glDepthMask(GL_TRUE);}
+        }
+        glDisable(GL_LIGHTING);glDisable(GL_CULL_FACE);
+        if(count[3]){
+            glShadeModel(GL_FLAT);
+            glDrawArrays(GL_TRIANGLES,start[3],count[3]-desertTyreVertices);
+            if(desertTyreVertices){
+                glShadeModel(GL_SMOOTH);
+                courseFX::begin(23,0,0,0,vehicleRenderEye);
+                glDrawArrays(GL_TRIANGLES,start[3]+count[3]-desertTyreVertices,desertTyreVertices);
+                courseFX::end();
+            }
+        }
+        if(roadCount){
+            using namespace courseTex;
+            courseFX::begin(roadMode,roadMode==2?Desert+10:Asphalt,roadMode==2?Asphalt:Relief);
+            glDrawArrays(GL_TRIANGLES,roadFirst,roadCount);
+            courseFX::end();
+        }
+        if(count[4]){
+            glShadeModel(GL_SMOOTH);glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);
+            glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-2,-2);
+            glDrawArrays(GL_TRIANGLES,start[4],count[4]);
+        }
+        bind(target,0);
+        glPopAttrib();glPopClientAttrib();
+    }
+} backgrounds[2],*recording=nullptr;
+void bgColor4f(float r,float g,float b,float a){
+    if(!recording)return glColor4f(r,g,b,a);
+    auto&c=recording->current.rgba;c[0]=r;c[1]=g;c[2]=b;c[3]=a;
+}
+void bgNormal3fv(const float*n){
+    if(!recording)return glNormal3fv(n);
+    std::copy_n(n,3,recording->current.normal);
+}
+void bgTexCoord2f(float u,float v){
+    if(!recording)return glTexCoord2f(u,v);
+    auto&t=recording->current.uv;t[0]=u;t[1]=v;
+}
+void bgVertex3d(double x,double y,double z){
+    if(!recording)return glVertex3d(x,y,z);
+    auto&p=recording->current.xyz;p[0]=x;p[1]=y;p[2]=z;
+    recording->emit();
+}
+void bgVertex3f(float x,float y,float z){bgVertex3d(x,y,z);}
+void bgPoint(Vec p){bgVertex3d(p.x,p.y,p.z);}
+// One turn around the tread, or a disc centred at (3,0) for the top.
+static double shadowPreview=-1;
+static int ridgePreview=-1;
+static bool garagePreview=false,servicePreview=false;
+static int edgePreview=-1;
+static Vec edgeEye,edgeTarget;
+static int treePreview=-1;
+static Vec shrubEye,shrubTarget;
+static bool towerPreview=false;
+static int tyrePreview=-1,stackIndex=0;
+static Vec previewCentre;
+static void tyreTriangle(int face,Vec a,Vec b,Vec c,float bottomUV=0){
+    int j=face/3;
+    auto edge=[&](Vec p,int k,float height){
+        if(face%3==2)bgTexCoord2f(3+cos(k*apex::pi/8),-sin(k*apex::pi/8));
+        else bgTexCoord2f(k/16.f,height==0?bottomUV:height);
+        bgPoint(p);
+    };
+    switch(face%3){
+        case 0:edge(a,j,0);edge(b,j+1,0);edge(c,j+1,1);break;
+        case 1:edge(a,j,0);edge(b,j+1,1);edge(c,j,1);break;
+        default:
+            if(j==0&&stackIndex++==tyrePreview)previewCentre=a;
+            bgTexCoord2f(3,0);bgPoint(a);edge(b,j,1);edge(c,j+1,1);
+    }
+}
+static size_t parkStack(const CourseScene& scene,size_t i){
+    const auto& t=scene.triangles[i];
+    const auto& name=scene.names[t.object];
+    size_t n=scene.kind==6?(name=="CHICANE_PARK_TYRES"?24:0):
+        name=="APEX_BOUNDARY_SAFETY_TYRE_BARRIER"?96:name=="COURSE_CONTINUOUS_OUTER_TYRE_ROW"?432:0;
+    if(!n||i+n>scene.triangles.size())return 0;
+    auto lo=t.vertices[0],hi=lo;
+    for(size_t k=i;k<i+n;k++){
+        const auto& face=scene.triangles[k];
+        if(face.object!=t.object)return 0;
+        for(auto& v:face.vertices){
+            if(v.a!=1||v.r!=lo.r||v.g!=lo.g||v.b!=lo.b)return 0;
+            lo.x=std::min(lo.x,v.x);lo.y=std::min(lo.y,v.y);lo.z=std::min(lo.z,v.z);
+            hi.x=std::max(hi.x,v.x);hi.y=std::max(hi.y,v.y);hi.z=std::max(hi.z,v.z);
+        }
+    }
+    if(fabs(hi.x-lo.x-2)>.002||fabs(hi.z-lo.z-2)>.002||fabs(hi.y-lo.y-(n==432?.82:.85))>.002)return 0;
+    recording->slot=courseTex::TyreStack;recording->scale=0;recording->gain=1;
+    bgColor4f(lo.r,lo.g,lo.b,1);
+    Vec top{(lo.x+hi.x)*.5,hi.y,(lo.z+hi.z)*.5},drop{0,lo.y-.045-hi.y,0};
+    // Extend the bottom of the shell into the bank, retaining the tyre pitch.
+    const double pitch=-drop.y/3.;
+    if(scene.kind==0){
+        // The two authored rows meet on a metre-high bank. Step up the low
+        // end by whole tyres without changing the collision footprint.
+        int extra=0;
+        if(std::hypot(top.x+358.,top.z-480.56)<.25)extra=2;
+        if(std::hypot(top.x+358.59,top.z-478.69)<.25)extra=1;
+        top.y+=extra*pitch;drop.y-=extra*pitch;
+        for(int k=0;k<8;++k){
+            Vec foot=top+Vec{cos(k*apex::pi/4),lo.y-top.y,sin(k*apex::pi/4)};
+            double h=groundSurfaces[0].roadsideHeight(foot,lo.y);
+            drop.y=std::min(drop.y,std::max(double(lo.y)-1.,h)-.045-top.y);
+        }
+    }
+    const float bottomUV=float(1.+drop.y/(3.*pitch));
+    Vec a=top+Vec{1,0,0};
+    for(int j=0;j<16;j++){
+        double angle=(j+1)*apex::pi/8;
+        Vec b=top+Vec{cos(angle),0,-sin(angle)};
+        tyreTriangle(j*3,a+drop,b+drop,b,bottomUV);
+        tyreTriangle(j*3+1,a+drop,b,a,bottomUV);
+        tyreTriangle(j*3+2,top,a,b);
+        a=b;
+    }
+    return n;
+}
+void drawCourseList(GLuint list){
+    backgrounds[list==titlePitCourseList].draw();
+    glCallList(list);
+}
 bool drawAuthoredRoadBands(const CourseScene&scene,const SceneTriangle&t){
     const auto&name=scene.names[t.object];
     if((scene.kind!=2&&scene.kind!=4)||(name.rfind("SUZUKA_ROAD_",0)!=0&&name!="APEX_ROAD_KAZE_MAIN"))return false;
@@ -599,7 +1334,7 @@ bool drawAuthoredRoadBands(const CourseScene&scene,const SceneTriangle&t){
     for(int band=int(std::floor(low/10.));band<=int(std::floor(high/10.));++band){
         auto poly=clip(clip(triangle,band*10.,true),(band+1)*10.,false);
         float tone=band%2?1.04f:1.f;
-        for(size_t i=1;i+1<poly.size();++i)for(size_t j:{size_t(0),i,i+1}){const auto&v=poly[j].v;glColor4f(v.r*tone,v.g*tone,v.b*tone,v.a);glVertex3d(v.x,v.y,v.z);}
+        for(size_t i=1;i+1<poly.size();++i)for(size_t j:{size_t(0),i,i+1}){const auto&v=poly[j].v;bgColor4f(v.r*tone,v.g*tone,v.b*tone,v.a);bgVertex3d(v.x,v.y,v.z);}
     }return true;
 }
 bool polishedCourseMaterials=true;
@@ -638,7 +1373,7 @@ void drawDesertRoadSand(const Track& track){
             }
             auto tri=[&](Vertex a,Vertex b,Vertex c){
                 if(std::max({a.alpha,b.alpha,c.alpha})<.005f)return;
-                for(auto sample:{a,b,c}){glColor4f(.72f,.57f,.39f,sample.alpha);v(sample.p);}
+                for(auto sample:{a,b,c}){bgColor4f(.72f,.57f,.39f,sample.alpha);v(sample.p);}
             };
             for(int j=0;j<subdivisions;j++)for(int k=0;k<subdivisions-j;k++){
                 tri(grid[j][k],grid[j+1][k],grid[j][k+1]);
@@ -705,19 +1440,18 @@ int parkTextureSlot(int course,const std::string& name){
 }
 
 bool useParkTexture(int slot){
-    (void)slot;
-    return false;
+    return recording&&slot>=0&&slot<7&&courseTex::id[courseTex::Castle+slot];
 }
 
 void parkTextureColor(const SceneVertex&v,int slot,double light,bool textured){
     if(textured){
         const float origin=slot==6?0.f:slot>=3?-64.f:-4.f;
         const float span=slot==6?1.f:slot>=3?128.f:12.f;
-        glTexCoord2f(v.r*span+origin,v.g*span+origin);
-        glColor4f(float(light),float(light),float(light),v.a);
+        bgTexCoord2f(v.r*span+origin,v.g*span+origin);
+        bgColor4f(float(light),float(light),float(light),v.a);
     }else{
         const auto&rgb=parkTextureFallback[size_t(slot)];
-        glColor4f(float(rgb[0]*light),float(rgb[1]*light),float(rgb[2]*light),v.a);
+        bgColor4f(float(rgb[0]*light),float(rgb[1]*light),float(rgb[2]*light),v.a);
     }
 }
 
@@ -752,9 +1486,401 @@ void drawKazeBridgeFittings(bool night){
     glPopAttrib();
 }
 
+std::function<void()> audioPump;
+// Static fittings share the opaque untextured batch with the rest of the park.
+static void towerFittings(){
+    recording->material(0);
+    auto box=[](double x,double z,double dx,double dz,double bottom,double top,float gray){
+        Vec corners[8];
+        for(int k=0;k<8;k++){
+            double u=x+((k&1)?dx:-dx),v=z+((k&2)?dz:-dz);
+            corners[k]={30.424+.96494*u-.2624*v,(k&4)?top:bottom,491.342+.2624*u+.96494*v};
+        }
+        auto quad=[&](int a,int b,int c,int d,float shade){
+            float g=gray*shade;
+            bgColor4f(.96f*g,.98f*g,g,1);
+            for(int k:{a,b,c,a,c,d})bgPoint(corners[k]);
+        };
+        quad(0,2,6,4,1);quad(3,1,5,7,.70f);
+        quad(1,0,4,5,.75f);quad(2,3,7,6,.92f);
+        quad(4,6,7,5,1);quad(0,1,3,2,.52f);
+    };
+    for(int side:{-1,1}){
+        for(int j=0;j<5;j++){
+            double y=8.04+4.1*j;
+            box(side*7.54,0,.04,10.08,y-.10,y+.04,.24f);
+            box(0,side*10.04,7.58,.04,y-.10,y+.04,.24f);
+            box(side*7.54,0,.04,10.08,y+.04,y+.29,.82f);
+            box(0,side*10.04,7.58,.04,y+.04,y+.29,.82f);
+        }
+        for(int j=1;j<=4;j++){
+            double y=30.29+.32*j,h=j==4?.09:.044;
+            box(side*12.55,0,.03,14.5,y,y+h,.79f);
+            box(0,side*14.5,12.55,.03,y,y+h,.79f);
+        }
+        for(int j=-6;j<=6;j++)box(side*12.55,j*14.5/6,.04,.046,30.29,31.62,.68f);
+        for(int j=-4;j<=4;j++)box(j*2.51,side*14.5,.046,.04,30.29,31.62,.68f);
+        double z=side*5.,top=side<0?43.4:41.9;
+        box(-3,z,1.1,1.7,36.4,37.48,.63f);
+        box(-3,z,.095,.095,37.48,top,.47f);
+        for(double y:{top-3.1,top-2.})box(-3,z,.09,.89,y,y+.105,.48f);
+        for(double v:{z-.86,z+.86})box(-3,v,.16,.12,top-3.46,top-1.58,.81f);
+    }
+    for(double z:{8.1,8.54}){
+        box(-11.13,z,.12,.11,.25,7.64,.63f);
+        for(double y:{1.5,4.3,7.2})box(-11.16,z,.17,.16,y,y+.12,.38f);
+    }
+    box(-11.38,2.15,.4,1.21,4.74,4.88,.77f);
+}
+// Subdivide only long crest edges at course load. Both neighbouring faces
+// evaluate the same midpoint and displacement to keep the ridge closed.
+static void parkRidge(SceneVertex a,SceneVertex b,SceneVertex c){
+    SceneVertex tri[]{a,b,c};
+    double longest=13.5*13.5;
+    int edge=-1;
+    for(int i=0;i<3;i++){
+        auto u=tri[i],w=tri[(i+1)%3];
+        if(std::max(u.y,w.y)<=30)continue;
+        double x=u.x-w.x,y=u.y-w.y,z=u.z-w.z,len=x*x+y*y+z*z;
+        if(len>longest){longest=len;edge=i;}
+    }
+    if(edge>=0){
+        auto u=tri[edge],w=tri[(edge+1)%3],v=tri[(edge+2)%3];
+        SceneVertex mid{(u.x+w.x)*.5f,(u.y+w.y)*.5f,(u.z+w.z)*.5f,(u.r+w.r)*.5f,
+                        (u.g+w.g)*.5f,(u.b+w.b)*.5f,(u.a+w.a)*.5f};
+        parkRidge(u,mid,v);parkRidge(mid,w,v);return;
+    }
+    for(auto v:tri){
+        double x=v.x,z=v.z;
+        double folds=2.85*sin(.052*x-.029*z+.72*cos(.078*z))+1.2*sin(.103*z+.094*x);
+        double peak=2.6*sin(.083*x+.054*z)+1.65*sin(.126*z-.047*x)+.94*cos(.243*x-.162*z)+.63*sin(.33*z+.19*x);
+        double y=v.y+softStep(clamp((v.y-6.)/25.,0.,1.))*folds+softStep(clamp((v.y-30.)/24.,0.,1.))*peak;
+        bgColor4f(v.b,v.b,v.b,v.a);bgTexCoord2f(v.r,v.g*192-64);bgVertex3d(x,y,z);
+    }
+}
+// Replace the closed Kaze facade with seven open bays. The road edge
+// is x=44, the original facade x=46. All supports stay behind the apron.
+// Rebuild the ten stand bays around the original seat and head positions.
+static void desertFurniture(const Track& track){
+    auto& b=*recording;
+    b.material(0);bgTexCoord2f(0,0);
+    const float up[]={0,1,0};bgNormal3fv(up);
+    auto face=[](Vec a,Vec c,Vec d,Vec e,RGB col){
+        bgColor4f(col.r,col.g,col.b,1);
+        for(Vec p:{a,c,d,a,d,e})bgPoint(p);
+    };
+    const RGB iron{.21f,.24f,.25f},stone{.52f,.49f,.43f},shade{.24f,.22f,.19f};
+    auto strut=[&](Vec a,Vec c,double w){
+        for(Vec v:{Vec{w,0,w},Vec{-w,w,w},Vec{0,w,-w}})
+            face(a-v,c-v,c+v,a+v,iron);
+    };
+    const Vec bays[]={{-27.118,1.234,26.634},{-25.958,2.301,44.749},{-24.712,3.334,62.788},
+        {-23.421,4.318,80.759},{-22.124,5.241,98.68},{-20.849,6.092,116.561},
+        {-19.625,6.860,134.408},{-18.478,7.540,152.216},{-17.433,8.123,170.0},{-16.518,8.606,187.741}};
+    for(auto center:bays){
+        auto q=[&](double x,double y,double z){return center+Vec{.998*x+.066*z,y,.998*z-.066*x};};
+        for(int j=0;j<10;j++){
+            double x=5.5-j,y=.35+j*.69;
+            face(q(x,y,-9),q(x,y,9),q(x-1,y,9),q(x-1,y,-9),stone);
+            face(q(x,y,-9),q(x,y,9),q(x,y-.72,9),q(x,y-.72,-9),shade);
+        }
+        face(q(-4.5,-1,-9),q(-4.5,7,-9),q(-4.5,7,9),q(-4.5,-1,9),shade);
+        for(double z:{-9.,9.}){
+            face(q(5.5,-1,z),q(-4.5,-1,z),q(-4.5,6.6,z),q(5.5,0,z),stone);
+            strut(q(-5,-1,z),q(-5,10,z),.13);
+            strut(q(-5,7,z),q(1,9.1,z),.1);
+        }
+        for(int j=0;j<6;j++){
+            double z=-9+3*j;
+            auto roof=[&](double x,double t){return q(x,9.3-.077*x+.08*abs(t-z-1.5),t);};
+            face(roof(-6,z),roof(7,z),roof(7,z+3),roof(-6,z+3),RGB{.43f,.42f,.38f});
+            strut(roof(-6,z),roof(7,z),.105);
+            strut(roof(-5,z)-Vec{0,.65,0},roof(7,z),.06);
+            strut(q(5.5,0,z),q(5.5,1.5,z),.04);
+        }
+        strut(q(5.5,1.5,-9),q(5.5,1.5,9),.05);
+        face(q(7,8.55,-9),q(7,9.1,-9),q(7,9.1,9),q(7,8.55,9),RGB{.79f,.73f,.6f});
+    }
+    auto foot=[&](double s,double d){
+        Vec p=track.position(s,d);
+        p.y=groundSurfaces[1].roadsideHeight(p,p.y);return p;
+    };
+    // Posts, inward returns and anti-aliased diamond steel mesh.
+    for(int mesh=0;mesh<2;mesh++)for(int side:{-1,1})for(int i=0;i<Track::fencePanels;i++){
+        double s=Track::fenceStart+4*i;
+        if(!track.fencePanel(i))continue;
+        Vec a=foot(s,side*Track::fenceOffset),c=foot(s+4,side*Track::fenceOffset),h{0,3.4,0};
+        Vec u=foot(s,side*11.15),v=foot(s+4,side*11.15);
+        u.y=a.y+4.1;v.y=c.y+4.1;
+        if(!mesh){
+            strut(a-Vec{0,.3,0},a+h,.055);strut(a+h,u,.05);strut(u,v,.035);strut(a+h,c+h,.04);
+            if(i==37){strut(c-Vec{0,.3,0},c+h,.055);strut(c+h,v,.05);}
+            continue;
+        }
+        if(courseFX::program&&courseTex::id[courseTex::Stripe]){
+            b.material(courseTex::Stripe);
+            auto panel=[&](Vec p,Vec q,Vec r,Vec t,float height){
+                Vec pts[]={p,q,r,t};bgColor4f(.23f,.25f,.26f,1);
+                for(int k:{0,1,2,0,2,3}){bgTexCoord2f(k==1||k==2?4:0,k>=2?height:0);bgPoint(pts[k]);}
+            };
+            panel(a,c,c+h,a+h,3.4f);panel(a+h,c+h,v,u,.9f);b.material(0);
+        }
+    }
+    // Build a conservative exclusion corridor once, including the opposite
+    // leg of hairpins, pit pavement, kerbs, and the outside of the barriers.
+    auto edge=[&](double s,int side){
+        return std::max({track.boundaryEdge(s,side),track.driveEdge(s,side),
+                         track.widthAt(s)*7.7/14.,11.7});
+    };
+    std::vector<double> limits(track.points.size());
+    for(size_t k=0;k<limits.size();++k)
+        limits[k]=std::max(edge(k*track.step,-1),edge(k*track.step,1));
+    // Reuse the woodland cutout textures and their mip chains. Look up
+    // by name because the authored foliage slots can change between exports.
+    int leaves[2]={},grassLeaf=courseTex::PalmLeaf;
+    const auto& names=courseTex::foliage[0].names;
+    for(size_t k=0;k<names.size()&&k<13;k++){
+        if(names[k]=="palm-leaves"&&courseTex::id[courseTex::Foliage+k])grassLeaf=courseTex::Foliage+int(k);
+        if(names[k]=="broadleaf-a")leaves[0]=courseTex::Foliage+int(k);
+        if(names[k]=="broadleaf-b")leaves[1]=courseTex::Foliage+int(k);
+    }
+    if(secondsLimit>0)printf("Shrub textures %u %u %u\n",courseTex::id[leaves[0]],courseTex::id[leaves[1]],courseTex::id[grassLeaf]);
+    int shrubs=0;
+    double leastGap=1e6;
+    for(int start:{650,1290,1650})for(int i=0;i<94;i++){
+        double s=start+i*2.13+sin(i*8.2)*1.8;
+        if(track.bridge(s)||track.tunnel(s))continue;
+        int side=i%2?1:-1;
+        double size=.46+.24*sin(i*7.18)+(i%7==0?.88:0.);
+        // The entire blade fan fits inside a horizontal disk of radius size.
+        double offset=edge(s,side)+size+1.75+1.35*(1+cos(i*2.47));
+        Vec root=track.position(s,side*offset);
+        double gap=1e6;
+        for(size_t k=0;k<limits.size();++k){
+            size_t next=(k+1)%limits.size();
+            Vec a=track.points[k].p,d=track.points[next].p-a,q=root-a;
+            double t=clamp((q.x*d.x+q.z*d.z)/std::max(1e-9,d.x*d.x+d.z*d.z),0.,1.);
+            double x=q.x-t*d.x,z=q.z-t*d.z;
+            gap=std::min(gap,std::sqrt(x*x+z*z)-std::max(limits[k],limits[next])-size);
+            if(gap<1.25)break;
+        }
+        if(gap<1.25)continue;
+        root.y=groundSurfaces[1].roadsideHeight(root,root.y)-.09;
+        if(treePreview==shrubs){
+            shrubTarget=root+Vec{0,.5*size,0};
+            shrubEye=shrubTarget+(track.position(s)-root)*(2.45*size/offset)+Vec{0,.33*size,0};
+        }
+        ++shrubs;leastGap=std::min(leastGap,gap);
+        for(int j=0;j<13;j++){
+            double angle=j*2.4+i,reach=size*(.26+.048*j);
+            Vec delta{cos(angle)*reach,size*(1.13-.058*j),sin(angle)*reach};
+            bool grass=size<.53||j%5==0;
+            int slot=grass?grassLeaf:leaves[(i+j)%2];
+            b.material(slot);
+            double width=size*(grass?.145:.32);
+            Vec w{-width*sin(angle),0,width*cos(angle)};
+            auto tip=root+delta;
+            if(!b.slot){
+                face(root-w,root+w,tip+w*.42,tip-w*.42,{.29f,.33f,.13f});
+                continue;
+            }
+            // Both end widths stay within the original clearance disk.
+            Vec pts[]={root-w*.54,root+w*.54,tip+w,tip-w};
+            for(int k:{0,1,2,0,2,3}){
+                float u=(k==1||k==2)?.996f:.004f,v=k>=2?.996f:.004f;
+                if(j%2)u=1-u;
+                if(grass)bgTexCoord2f(v,u);else bgTexCoord2f(u,1-v);
+                float tone=(k>=2?1.f:.49f)*(1.f-.055f*(j%4));
+                bgColor4f(tone*.99f,tone*.93f,tone*.91f,1);
+                bgPoint(pts[k]);
+            }
+        }
+    }
+    b.material(0);
+    if(secondsLimit>0)printf("DESERT shrubs=%d minimum clearance=%.3fm\n",shrubs,shrubs?leastGap:0.);
+    bgTexCoord2f(0,0);
+}
+static void kazePitHouse(){
+    using namespace courseTex;
+    auto& b=*recording;
+    auto face=[](Vec a,Vec c,Vec d,Vec e,RGB ink){
+        bgColor4f(ink.r,ink.g,ink.b,1);
+        for(Vec p:{a,c,d,a,d,e})bgPoint(p);
+    };
+    auto block=[&](double x,double y,double z,double X,double Y,double Z,RGB ink){
+        auto tint=[&](float k){return RGB{ink.r*k,ink.g*k,ink.b*k};};
+        face({x,y,z},{x,y,Z},{x,Y,Z},{x,Y,z},ink);
+        face({X,y,Z},{X,y,z},{X,Y,z},{X,Y,Z},tint(.64f));
+        face({x,y,z},{x,Y,z},{X,Y,z},{X,y,z},tint(.73f));
+        face({x,y,Z},{X,y,Z},{X,Y,Z},{x,Y,Z},tint(.84f));
+        face({x,Y,z},{x,Y,Z},{X,Y,Z},{X,Y,z},tint(1.14f));
+        face({x,y,z},{X,y,z},{X,y,Z},{x,y,Z},tint(.57f));
+    };
+    const RGB concrete{.32f,.34f,.39f},steel{.13f,.17f,.22f},lamp{.91f,.96f,1.f};
+    for(int i=0;i<7;i++){
+        double k=31*i-30;
+        b.material(0);
+        bgTexCoord2f(0,0);
+        for(double side:{-1.,1.}){
+            double edge=k+side*12.;
+            b.slot=Kaze; // dedicated concrete surface
+            block(46,2,edge-2,53,16,edge+2,concrete);
+            b.material(0);
+            double jamb=k+side*10.22;
+            block(45.58,8.05,jamb-.25,46.15,16,jamb+.25,steel);
+            block(45.54,8.12,jamb-.27,46.16,9.02,jamb+.27,{.88f,.56f,.08f});
+            // Waist-height cabinets and equipment rails inside each garage.
+            double cabinet=k+side*9.25;
+            block(48.5,8.09,cabinet-.61,52.97,9.32,cabinet+.61,{.13f,.19f,.26f});
+            block(48.4,9.32,cabinet-.66,53,9.42,cabinet+.66,{.54f,.57f,.61f});
+            // Recessed drawer pulls, facing the open apron.
+            for(int row=0;row<4;row++){
+                double y=8.25+.26*row;
+                block(48.46,y,cabinet-.49,48.51,y+.038,cabinet+.49,{.55f,.62f,.69f});
+            }
+            for(double xx:{47.,50.,52.5})
+                block(xx,9.45,jamb-.36,xx+.16,15.8,jamb+.36,{.44f,.49f,.55f});
+        }
+        // Numbered blade on the near jamb, legible from the pit lane.
+        const double sign=k+11.96;
+        block(45.48,11.35,sign-1.21,46.01,13.35,sign+1.21,{.04f,.06f,.092f});
+        block(45.46,13.25,sign-1.21,45.50,13.36,sign+1.21,{.22f,.81f,1.f});
+        auto digit=[&](int value,double center){
+            constexpr int masks[]={63,6,91,79,102,109,125,7};
+            auto stroke=[&](int bit,double x,double y,double w,double h){
+                if(!(masks[value]&bit))return;
+                double z=center+x;
+                face({45.45,y,z},{45.45,y,z+w},{45.45,y+h,z+w},{45.45,y+h,z},lamp);
+            };
+            stroke(1,-.32,12.94,.64,.12);stroke(2,.25,12.36,.12,.6);
+            stroke(4,.25,11.69,.12,.59);stroke(8,-.32,11.58,.64,.12);
+            stroke(16,-.37,11.69,.12,.59);stroke(32,-.37,12.36,.12,.6);
+            stroke(64,-.32,12.26,.64,.12);
+        };
+        digit(0,sign-.46);digit(i+1,sign+.46);
+        block(45.9,16,k-14,53.1,17,k+14,concrete);
+        block(42.9,15.72,k-13.75,46.1,16.08,k+13.75,steel);
+        block(42.86,15.97,k-13.75,42.94,16.18,k+13.75,i%2?RGB{.88f,.22f,.095f}:RGB{.05f,.56f,.75f});
+        block(45.27,16.98,k-14,58,17.23,k+14,{.23f,.26f,.32f});
+        for(double xx:{43.48,46.5,49.55,52.35}){
+            block(xx,15.47,k-10,xx+.27,15.73,k+10,steel);
+            for(double dz:{-5.,5.})
+                face({xx,15.46,k+dz-4.3},{xx+.26,15.46,k+dz-4.3},{xx+.26,15.46,k+dz+4.3},{xx,15.46,k+dz+4.3},lamp);
+        }
+        for(int j=0;j<4;++j){
+            double z=k-9.+j*6.;
+            block(45.31,16.29,z-2.88,46,16.82,z+2.88,{.055f,.086f,.126f});
+            block(45.28,16.46,z-2.68,45.34,16.56,z+2.68,{.8f,.855f,.93f});
+        }
+        b.slot=Kaze+7;
+        face({53,8.08,k-10},{53,8.08,k+10},{53,16,k+10},{53,16,k-10},{1,1,1});
+        b.slot=Kaze+15;
+        face({44,8.075,k-14},{53,8.075,k-14},{53,8.075,k+14},{44,8.075,k+14},{1,1,1});
+    }
+    b.material(0);
+}
+// Course 0 uses separate clockwise ramp meshes. Fit the lettering to their
+// centre lines and sample the asphalt before uploading the static geometry.
+static void parkPitPaint(SceneVertex& v,bool entry){
+    const float dz=(v.z-(entry?288.614f:457.614f))*(entry?3.45f:3.2f);
+    v.x=entry ? -19.94f-.22f*dz+(v.x+18.996f)*1.48f
+              : -20.95f-.063f*dz+(v.x+22.048f)*.82f;
+    v.z=(entry?288.6f:457.6f)+dz;
+    double floor;
+    if(pitSurfaces[0].height({v.x,v.y,v.z},floor))v.y=float(floor+.082);
+    else v.y+=(entry?-.023f:.015f)*dz;
+}
+
+// Fit the last few spans of the clockwise park rails into the tyre caps.
+// Use the same displacement for every face at a joint, including the posts.
+static void parkRailEnd(SceneVertex& v,const std::string& name){
+    auto ease=[](double x){double t=clamp(x,0.,1.);return t*t*(3.-2.*t);};
+    if(name.ends_with("R_908M")){
+        if(v.z<61&&v.x<-169){
+            double w=ease((-v.x-169)/7.29);
+            v.x-=1.32*w;v.z+=.89*w;v.y+=.36*w;
+        }else if(v.z>224&&v.x<-157){
+            double w=ease((-v.x-157)/9.29);
+            v.x-=3.32*w;v.z-=1.06*w;v.y+=.14*w;
+        }
+    }else if(name.ends_with("L_1230M")&&v.z>25&&v.z<30&&v.x>-198&&v.x<-187){
+        // Remove the sharp ramp at the last three cross sections.
+        double w=ease((v.x+198)/10.07);
+        double ramp=std::max(0.,v.x+191.36);
+        double rise=std::min(1.30,.275*ramp+.149*std::max(0.,ramp-1.1));
+        v.y+=.85*w-rise;
+        v.x+=3.55*w;v.z-=3.76*w;
+    }else if(name.ends_with("L_143M")&&v.z>243&&v.z<251&&v.x>-286&&v.x<-276){
+        double w=ease((v.x+286)/9.63);
+        v.x+=3.88*w;v.z+=2.94*w;v.y+=.35*w;
+    }
+}
+
 void drawAuthoredBackground(const CourseScene&scene,const Track& track){
+    const bool tower=recording&&scene.kind==0&&courseFX::program&&courseTex::id[courseTex::Clouds]&&
+        courseTex::id[courseTex::TowerGlass]&&courseTex::id[courseTex::Concrete]&&
+        std::find(scene.names.begin(),scene.names.end(),"START78_HOME_TOWER_CORE")!=scene.names.end();
     const bool polished=polishedCourseMaterials&&scene.look.ready();
     const bool night=nightCourse(scene.kind);
+    const bool openBays=night&&recording&&courseFX::program&&courseTex::id[courseTex::Garage]&&
+        std::find(scene.names.begin(),scene.names.end(),"KAZE_GARAGE_DOOR_06")!=scene.names.end();
+    std::map<std::array<float,3>,int> railEnds;
+    std::map<std::pair<float,float>,float> wallFeet;
+    if(night&&recording&&courseFX::program)for(const auto& tri:scene.triangles){
+        const auto& object=scene.names[tri.object];
+        if(object!="KAZE_SAFETY_WALL"&&object!="KAZE_BRIDGE_RAIL")continue;
+        const auto& v=tri.vertices;
+        if(v[1].x==v[2].x&&v[1].z==v[2].z){
+            for(int i=0;i<2;++i)++railEnds[{v[i].x,v[i].y,v[i].z}];
+        }
+        for(const auto& v:tri.vertices){
+            auto& y=wallFeet.try_emplace(std::make_pair(v.x,v.z),v.y).first->second;
+            y=std::min(y,v.y);
+        }
+    }
+    // Weld only isolated pairs closer than one rail thickness plus tolerance.
+    // Keep service openings and unpaired ends capped.
+    using RailKey=std::array<float,3>;
+    std::map<RailKey,SceneVertex> joints;
+    std::vector<RailKey> tips;
+    for(auto& [key,count]:railEnds)if(count==1)tips.push_back(key);
+    for(auto& a:tips){
+        if(joints.contains(a))continue;
+        for(auto& b:tips){
+            if(b<=a||joints.contains(b))continue;
+            Vec delta{a[0]-b[0],a[1]-b[1],a[2]-b[2]};
+            if(length(delta)>.21)continue;
+            SceneVertex mid{(a[0]+b[0])*.5f,(a[1]+b[1])*.5f,(a[2]+b[2])*.5f};
+            joints[a]=joints[b]=mid;
+            railEnds[a]=railEnds[b]=2;
+            break;
+        }
+    }
+    auto joint=[&](const SceneVertex& v){
+        auto it=joints.find({v.x,v.y,v.z});
+        return it==joints.end()?v:it->second;
+    };
+    // Preserve all shared lower corners of each post when seating it in soil.
+    std::map<RailKey,bool> postFeet,gravelEnds;
+    if(scene.kind==0||scene.kind==6)for(const auto& tri:scene.triangles){
+        const auto& n=scene.names[tri.object];
+        if(scene.kind==0&&n.starts_with("APEX_AUTHORED_GUARDRAIL_RAIL_")){
+            for(int i=0;i<3;++i){
+                auto& a=tri.vertices[i];auto& b=tri.vertices[(i+1)%3];
+                if(a.x==b.x&&a.z==b.z&&std::abs(a.y-b.y)>.75f)
+                    postFeet[{a.x,std::min(a.y,b.y),a.z}]=true;
+            }
+        }
+        if(scene.kind==6&&n=="SOIL_GRAVEL")
+            for(auto& v:tri.vertices)gravelEnds[{v.x,v.y,v.z}]=false;
+    }
+    if(scene.kind==6)for(const auto& tri:scene.triangles){
+        if(scene.names[tri.object]!="GRASS_VERGE")continue;
+        for(auto& v:tri.vertices){
+            auto it=gravelEnds.find({v.x,v.y,v.z});
+            if(it!=gravelEnds.end())it->second=true;
+        }
+    }
     std::vector<unsigned> windowTriangles(night?scene.names.size():0);
     const Vec courseSun=courseSunDirection(scene);
     glPushAttrib(GL_LIGHTING_BIT);if(polished){GLfloat sun[]={float(courseSun.x),float(courseSun.y),float(courseSun.z),0};glLightfv(GL_LIGHT0,GL_POSITION,sun);GLfloat diffuse[]={scene.look.diffuse[0],scene.look.diffuse[1],scene.look.diffuse[2],1};glLightfv(GL_LIGHT0,GL_DIFFUSE,diffuse);}
@@ -762,18 +1888,103 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
     glShadeModel(GL_SMOOTH);
     std::vector<size_t> nearDetailTriangles;
     unsigned garageWallFaces=0;
+    int nearest=-1;
+    auto projectRoad=[&](const SceneVertex& v,bool lateral){
+        const int n=int(track.points.size());
+        auto distance2=[&](int i){
+            Vec e=track.points[i].p-Vec{v.x,v.y,v.z};
+            return e.x*e.x+e.z*e.z+(scene.kind==6?4.*e.y*e.y:0.);
+        };
+        if(nearest<0||distance2(nearest)>225||(scene.kind==6&&std::abs(track.points[nearest].p.y-v.y)>2)){
+            nearest=0;
+            for(int k=1;k<n;k+=4)if(distance2(k)<distance2(nearest))nearest=k;
+        }
+        int anchor=nearest;
+        double best=1e30,station=0;
+        for(int j=-6;j<=6;j++){
+            int k=(anchor+n+j)%n;
+            auto p=track.points[k].p,d=track.points[(k+1)%n].p-p;
+            double x=v.x-p.x,z=v.z-p.z;
+            double t=clamp((x*d.x+z*d.z)/std::max(1e-9,d.x*d.x+d.z*d.z),0.,1.);
+            x-=t*d.x;z-=t*d.z;
+            if(x*x+z*z<best){nearest=k;best=x*x+z*z;station=(k+t)*track.step;}
+        }
+        auto center=track.at(station);
+        double across=lateral?(v.x-center.p.x)*cos(center.yaw)-(v.z-center.p.z)*sin(center.yaw):sqrt(best)-track.widthAt(station)*.5;
+        return std::pair{station,across};
+    };
+    // Index the inner shoulder and outer bank of each gravel trap. Build once,
+    // then interpolate the same two distances on both overlapping surfaces.
+    using Point3=std::array<float,3>;
+    using Segment=std::pair<Point3,Point3>;
+    std::map<std::pair<int,int>,std::vector<Segment>> rim;
+    auto cell=[](float x){return int(std::floor(x*.25f));};
+    if(scene.kind==0&&recording&&courseFX::program&&track.points.size()>12){
+        size_t sand=std::find(scene.names.begin(),scene.names.end(),"COURSE_SAND_RUNOFF_SURFACE")-scene.names.begin();
+        std::map<Segment,int> edges;
+        for(auto& t:scene.triangles)if(t.object==sand){
+            for(int j=0;j<3;j++){
+                auto& v=t.vertices[j];auto& w=t.vertices[(j+1)%3];
+                Point3 a{v.x,v.y,v.z},b{w.x,w.y,w.z};
+                if(b<a)std::swap(a,b);
+                ++edges[{a,b}];
+            }
+        }
+        int index=0;
+        for(auto& [line,uses]:edges){
+            if(uses!=1)continue;
+            const auto& [a,b]=line;
+            if(std::hypot(a[0]-b[0],a[2]-b[2])>=12)continue;
+            SceneVertex v{};v.x=(a[0]+b[0])*.5f;v.z=(a[2]+b[2])*.5f;v.y=(a[1]+b[1])*.5f;
+            auto [station,gap]=projectRoad(v,false);
+            if(gap<=1.1)continue;
+            if(gap<2.1&&index++==edgePreview){
+                edgeTarget={v.x,v.y,v.z};
+                edgeEye=edgeTarget+Vec{0,2.1,0}+(track.at(station-4).p-track.at(station).p);
+            }
+            for(int x=cell(std::min(a[0],b[0]))-1;x<=cell(std::max(a[0],b[0]))+1;x++)
+                for(int z=cell(std::min(a[2],b[2]))-1;z<=cell(std::max(a[2],b[2]))+1;z++)
+                    rim[{x,z}].push_back(line);
+        }
+        if(secondsLimit>0)printf("Park runoff edges=%d\n",index);
+        nearest=-1;
+    }
+    auto edgeDistance=[&](const SceneVertex& v){
+        auto found=rim.find({cell(v.x),cell(v.z)});
+        float squared=16;
+        if(found!=rim.end())for(auto& [a,b]:found->second){
+            float x=v.x-a[0],z=v.z-a[2],dx=b[0]-a[0],dz=b[2]-a[2];
+            float t=std::clamp((x*dx+z*dz)/std::max(1.e-6f,dx*dx+dz*dz),0.f,1.f);
+            if(std::abs(v.y-a[1]-t*(b[1]-a[1]))>.8f)continue;
+            x-=t*dx;z-=t*dz;
+            squared=std::min(squared,x*x+z*z);
+        }
+        return std::sqrt(squared);
+    };
+    auto roadUV=[&](const SceneVertex& v,bool lateral){
+        auto [station,across]=projectRoad(v,lateral);
+        auto size=recording->data.size();
+        if(size%3){double base=recording->data[size-size%3].uv[0];station=base+std::remainder(station-base,track.size);}
+        bgTexCoord2f(station,across);
+    };
     for(int pass=0;pass<3;++pass){
         const bool nearDetails=pass==2;
         const bool transparent=pass==1;
         const size_t count=nearDetails?nearDetailTriangles.size():scene.triangles.size();
         if(nearDetails&&count==0)break;
         if(transparent){glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);}
-        glBegin(GL_TRIANGLES);
+        if(recording)recording->pass=pass,recording->start[pass]=recording->data.size();else glBegin(GL_TRIANGLES);
+        if(openBays&&pass==0)kazePitHouse();
+        if(recording&&scene.kind==1&&pass==0)desertFurniture(track);
         for(size_t i=0;i<count;++i){
+            if(!(i%16384)&&audioPump)audioPump();
             const size_t triangleIndex=nearDetails?nearDetailTriangles[i]:i;
             const auto& t=scene.triangles[triangleIndex];
             auto&hidden=courseBoundarySafety[scene.kind].hiddenTriangles;if(boundarySafetyVisible&&hidden.size()==scene.triangles.size()&&hidden[triangleIndex])continue;
             bool alpha=false;for(const auto&v:t.vertices)alpha|=v.a<.999f;if(alpha!=bool(transparent))continue;
+            if(!pass&&recording&&courseFX::program&&polished&&(scene.kind==0||scene.kind==6)){
+                if(auto n=parkStack(scene,i)){i+=n-1;continue;}
+            }
             const auto authored=scene.look.at(triangleIndex);
             const bool stratifiedMountain=scene.kind==0&&
                 (authored.flags==stratifiedMountainMaterial||authored.flags==forestMountainMaterial||
@@ -785,6 +1996,15 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
             const bool canyonUV=canyonMaterial&&(authored.flags&0x80u);
             bool monacoFacade=scene.kind==5&&SceneLook::monacoFacade(authored.flags);
             const auto&name=scene.names[t.object];
+            if(recording&&scene.kind==1&&name.starts_with("C2_Paddock_Canopy_Grandstand_"))continue;
+            if(night&&!courseTex::audience[4].empty()&&(name=="KAZE_SPECTATORS"||name=="KAZE_SPECTATOR_HEADS"))continue;
+            if(scene.kind==0&&courseTex::bridgeReady&&courseTex::visitorGroup(name)>=0)continue;
+            const bool parkWord=scene.kind==0&&(name=="PIT IN"||name=="PIT OUT");
+            const bool parkLine=scene.kind==0&&name=="PIT_IN_OUT_WHITE_MARKINGS";
+            const bool pitInk=parkLine||parkWord||name=="APEX_PIT_ENTRY_SOLID_LINE"||
+                name=="APEX_PIT_EXIT_SOLID_LINE"||(name.starts_with("APEX_PIT_DESIGN_")&&
+                (name.ends_with("_TEXT")||name.ends_with("_TRANSVERSE")||name.ends_with("_EDGE")||
+                 name.ends_with("_OUTLINE")||name.find("_DIRECTION_")!=std::string::npos));
             const bool beginnerOuterVerge=scene.kind==0&&name=="COURSE_OUTER_DARK_GREEN_VERGE";
             const bool beginnerCompactVerge=scene.kind==0&&name=="APEX_COMPACT_GRASS_VERGE";
             const bool beginnerGrassSlope=scene.kind==0&&name=="COURSE_GRASS_TRANSITION_SLOPES";
@@ -794,6 +2014,12 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
             const auto&pa=t.vertices[0];const auto&pb=t.vertices[1];const auto&pc=t.vertices[2];
             Vec fn{(pb.y-pa.y)*(pc.z-pa.z)-(pb.z-pa.z)*(pc.y-pa.y),(pb.z-pa.z)*(pc.x-pa.x)-(pb.x-pa.x)*(pc.z-pa.z),(pb.x-pa.x)*(pc.y-pa.y)-(pb.y-pa.y)*(pc.x-pa.x)};
             double fnLength=length(fn);if(fnLength<1e-12)fn={0,1,0};else fn=fn*(1./fnLength);
+            if(openBays){
+                if(name.starts_with("KAZE_GARAGE_DOOR_"))continue;
+                if(name.starts_with("KAZE_PIT_GARAGE_")&&std::abs(pa.x-46)<.01&&std::abs(fn.x)>.99)continue;
+                // The tower's lower box otherwise intersects the second opening.
+                if(name=="KAZE_CONTROL_TOWER"&&std::max({pa.y,pb.y,pc.y})<17)continue;
+            }
             const bool nightRoad=night&&(name=="APEX_ROAD_KAZE_MAIN"||name=="APEX_KAZE_PIT_ROAD"||
                                          name.starts_with("APEX_PIT_DESIGN_")||name=="KAZE_ART_CITY_STREETS");
             const bool nightPaint=nightRoad&&std::any_of(std::begin(t.vertices),std::end(t.vertices),[](const SceneVertex& p){
@@ -804,8 +2030,212 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
             if(scene.kind==5&&name.starts_with("Riviera grove ")){
                 continue;
             }
+            if(recording){
+                using namespace courseTex;
+                auto& b=*recording;
+                b.material(0);
+                // Extrude each Kaze wall quad once into the static buffer. Keep the
+                // forward ridges on the collision plane and all depth outside it.
+                if(night&&courseFX::program&&(name=="KAZE_SAFETY_WALL"||name=="KAZE_BRIDGE_RAIL")){
+                    if(pb.x!=pc.x||pb.z!=pc.z)continue;
+                    b.slot=Kaze+1;
+                    auto endpoint=[&](const SceneVertex& v){
+                        auto [s,d]=projectRoad(v,true);
+                        const auto center=track.at(s);
+                        const double sign=d<0?-1.:1.;
+                        const Vec out{sign*cos(center.yaw),0,-sign*sin(center.yaw)};
+                        return std::pair{out,s};
+                    };
+                    const auto first=joint(pa),last=joint(pb);
+                    auto [left,u]=endpoint(first);
+                    auto [right,w]=endpoint(last);
+                    w=u+std::remainder(w-u,track.size);
+                    const Vec a{first.x,first.y,first.z},z{last.x,last.y,last.z};
+                    const double height=pc.y-pb.y;
+                    const auto point=[&](bool end,double depth,double y){
+                        return (end?z:a)+(end?right:left)*depth+Vec{0,y,0};
+                    };
+                    auto quad=[&](Vec A,Vec B,Vec C,Vec D,float lo,float hi,float shade){
+                        bgColor4f(pa.r,pa.g,shade,1);
+                        auto emit=[](Vec v,double s,float y){bgTexCoord2f(s,y);bgPoint(v);};
+                        emit(A,u,lo);emit(B,w,lo);emit(C,w,hi);
+                        emit(A,u,lo);emit(C,w,hi);emit(D,u,hi);
+                    };
+                    const double bottom=.14,back=.185;
+                    const bool capA=railEnds.at({pa.x,pa.y,pa.z})==1;
+                    const bool capB=railEnds.at({pb.x,pb.y,pb.z})==1;
+                    for(int j=0;j<6;++j){
+                        const double y=bottom+(height-bottom)*j/6.,top=y+(height-bottom)/6.;
+                        const double d=j%2?0.:.078,e=.078-d;
+                        auto A=point(false,d,y),B=point(true,d,y),C=point(true,e,top),D=point(false,e,top);
+                        quad(A,B,C,D,y,top,j%2?1.1f:.73f);
+                        if(capA)quad(point(false,back,y),A,D,point(false,back,top),y,top,.64f);
+                        if(capB)quad(B,point(true,back,y),point(true,back,top),C,y,top,.64f);
+                    }
+                    quad(point(false,.078,height),point(true,.078,height),point(true,back,height),point(false,back,height),height,height,1.24f);
+                    quad(point(false,back,height),point(true,back,height),point(true,back,bottom),point(false,back,bottom),height,bottom,.65f);
+                    quad(point(false,back,bottom),point(true,back,bottom),point(true,.078,bottom),point(false,.078,bottom),bottom,bottom,.44f);
+                    // Box posts follow the slope, including the longer bridge spans.
+                    b.material(0);
+                    int posts=std::max(1,int(std::ceil(length(z-a)/4.6)));
+                    for(int j=0;j<posts;++j){
+                        double t=(j+.5)/posts;
+                        Vec out=left*(1-t)+right*t,along{out.z,0,-out.x};
+                        Vec base=a+(z-a)*t+out*.19,up{0,height-.045,0};
+                        Vec corners[]={base-along*.09-out*.08,base+along*.09-out*.08,base+along*.09+out*.08,base-along*.09+out*.08};
+                        for(int k=0;k<4;k++){
+                            Vec q=corners[k],r=corners[(k+1)%4];
+                            float l=k%2?.155f:.245f;
+                            bgColor4f(l,l*1.06f,l*1.15f,1);
+                            bgPoint(q);bgPoint(r);bgPoint(r+up);bgPoint(q);bgPoint(r+up);bgPoint(q+up);
+                        }
+                    }
+                    continue;
+                }
+                // Close the exported gap below the inland beach edge in the static mesh only.
+                if(scene.kind==0&&courseFX::program&&id[Sand]&&name=="APEX193_WHITE_SAND_BEACH"){
+                    for(int j=0;j<3;++j){
+                        const auto& p=t.vertices[j];
+                        const auto& q=t.vertices[(j+1)%3];
+                        if(std::abs(p.x-70.f)>.01f||std::abs(q.x-70.f)>.01f)continue;
+                        b.material(Sand,1.9f,2);
+                        bgColor4f(1,1,1,1);bgTexCoord2f(0,0);
+                        auto edge=[](const auto& v,bool inner){
+                            bgVertex3f(inner?66.f:v.x,inner?-2.55f:v.y,v.z);
+                        };
+                        edge(q,false);edge(p,false);edge(p,true);
+                        edge(q,false);edge(p,true);edge(q,true);
+                        b.material(0);
+                    }
+                }
+                if(stratifiedMountain&&courseFX::program&&mountainTexturesReady()){
+                    b.material(Rock);parkRidge(pa,pb,pc);continue;
+                }
+                const bool parkFX=scene.kind==0&&courseFX::program&&!transparent;
+                if(parkFX&&id[Clouds]&&id[Sea]&&name=="PARK_POND_WATER")b.slot=Pond;
+                else if(parkFX&&(name=="PIT_CLOCKWISE_ASPHALT"||name=="APEX_BEGINNER1_OUTER_ROAD"))b.material(Asphalt);
+                else if(parkFX&&name=="APEX190_OPEN_SEA_WATER")b.material(Sea);
+                else if(parkFX&&(name=="RICH_PARK_CIRCUS_TENT"||name=="PARK_CIRCUS_LEVEL_FLOOR"))b.slot=Tent;
+                else if(parkFX&&!parkAtlas&&(name=="APEX_CASTLE_GOLD"||name=="APEX_PARK_FERRIS_FIXED_GOLD"))b.slot=Brass;
+                else if(parkFX&&(name.starts_with("APEX_AUTHORED_GUARDRAIL_RAIL_")||name=="APEX_AUTHORED_GUARDRAIL_SAFETY_STEEL"))b.slot=Zinc;
+                else if(parkFX&&name.starts_with("APEX_LAKESIDE_")){
+                    if(name.ends_with("_STEEL"))b.slot=Zinc;
+                    else if(name.ends_with("_PIER")||name.ends_with("_FRAME")||name.ends_with("_SIGN"))b.slot=Pier;
+                    else b.slot=PitStructure;
+                }
+                else if(parkFX&&(name=="APEX59_STAND_TERRACES"||name=="APEX59_STAND_ROOF"||name=="APEX_AUTHORED_GUARDRAIL_SAFETY_CONCRETE"))b.slot=PitStructure;
+                else if(scene.kind==0&&courseFX::program&&id[Workshop]&&name=="APEX59_PIT_GARAGE_REAR"&&
+                   std::abs(fn.x)>.95&&pa.x>-61.5)b.material(Workshop);
+                else if(scene.kind==0&&courseFX::program&&id[Concrete]&&
+                    (name=="APEX59_PIT_GARAGE_COLUMNS"||name=="APEX59_PIT_WALL"||name=="APEX59_PIT_GARAGE_SLAB"||name=="APEX59_PIT_GARAGE_ROOF")){
+                    b.slot=PitStructure;
+                }else if(tower&&name.starts_with("START78_HOME_TOWER_")){
+                    auto part=std::string_view(name).substr(sizeof("START78_HOME_TOWER_")-1);
+                    if(part=="WINDOWS"||part=="MULLIONS"||part=="BANDS"||part=="RAIL"||part=="ANTENNA")continue;
+                    if(part=="CORE"||part=="CONTROL_ROOM"){
+                        if(std::abs(fn.y)<.1)b.material(TowerGlass);
+                        else b.slot=TowerWall;
+                    }else if(part=="BASE"||part=="CANOPY"||part=="BALCONY")b.slot=TowerWall;
+                }
+                else if(parkAtlas)b.material(Castle+parkSlot);
+                else if(scene.kind==1&&name=="RICH_DESERT_TUNNEL_BORE"&&courseFX::program)b.material(Concrete);
+                else if(canyonUV)b.material(Desert+canyonLayer);
+                else if(courseFX::program&&scene.kind==0&&!transparent&&
+                    (beginnerOuterVerge||beginnerCompactVerge||beginnerGrassSlope||name=="PIT_RAMP_GRASS_SLOPES"||name=="PIT_WALL_MEDIAN_SLOPE"))b.material(Verge);
+                else if(courseFX::program&&scene.kind==0&&name=="COURSE_SAND_RUNOFF_SURFACE")b.material(Gravel);
+                else if(courseFX::program&&scene.kind==0&&(name=="APEX193_WHITE_SAND_BEACH"||(name=="Terrain"&&pa.r>pa.g*1.1)))b.material(Sand,1.9f,2);
+                else if(courseFX::program&&scene.kind==0&&name=="Terrain")b.material(Grass);
+                else if(courseFX::program&&scene.kind==0&&!transparent&&(authored.flags==0x2000003cu||authored.flags==0x2000001cu))b.material(name.find("KERB")!=std::string::npos?Kerb:Stripe);
+                else if(courseFX::program&&scene.kind==6&&name=="RENEWAL_KERB")b.material(Kerb);
+                else if(scene.kind==6&&courseFX::program&&name=="APEX_ROAD_RENEWAL")b.material(Asphalt);
+                else if(scene.kind==6&&courseFX::program&&name.starts_with("GRASS_"))b.material(Grass);
+                else if(scene.kind==6&&courseFX::program){
+                    if(name=="ARMCO")b.slot=Renewal+3;
+                    else if(name=="WIRE_MESH")b.slot=Renewal+2;
+                    else if(name=="CONCRETE_WALL"||name=="TERRACE"||name=="PIT_DIVIDER"||name=="STAND_PLINTH"||name=="STAND_BACK")b.slot=Renewal+5;
+                    else if(name=="SEATING")b.slot=Renewal+6;
+                    else if(name=="GARAGE_SHUTTER")b.slot=Renewal+7;
+                    else if(name=="IMPACT_COVER")b.slot=Renewal+8;
+                    else if(name=="SOIL_GRAVEL")b.material(Gravel);
+                    else if(name=="APRON_GREEN")b.material(Verge);
+                    else if(name=="PIT_EDGE"||name=="WHITE_EDGE")b.material(Stripe);
+                    else if(name=="APEX199_PIT_ROAD")b.slot=Renewal+4;
+                    else if(name=="RETENTION_POND")b.slot=Pond;
+                    else if(name=="CONTROL_GLASS"||name=="SKY_LOUNGE"||name=="PADDOCK_RIBBON"||name=="CONCOURSE_GLASS"||name=="CONTROL_LINK")b.slot=Renewal+9;
+                    else if(name.find("MOUNTAIN")!=std::string::npos)b.material(Rock,2.1f,18);
+                    // The park canopy image is foliage. Keep structural steel in its authored finish.
+                    else if(name=="CANOPY_LINER"||name=="PEARL_CANOPY")b.slot=Canopy;
+                }
+                else if(nightAsphalt&&courseFX::program)b.material(Asphalt);
+                else if(night&&courseFX::program&&(name=="KAZE_SEA"||name=="KAZE_ART_COASTAL_WATER_SHELF"||name=="KAZE_NATURAL_LAKE"))b.material(Bay);
+                else if(night&&courseFX::program){
+                    // Match the night harbour material numbers in the Metal renderer.
+                    int part=0;
+                    if(name=="KAZE_SAFETY_WALL"||name=="KAZE_PIT_DIVIDER")part=2;
+                    else if(name=="KAZE_KERBS"||name=="KAZE_WHITE_EDGE"||name=="KAZE_LANE_DASH")part=3;
+                    else if(name.starts_with("KAZE_SUSPENSION_TOWER_")||name.starts_with("KAZE_SUSPENSION_CROSSBEAM_"))part=5;
+                    else if(name.starts_with("KAZE_SUSPENSION_MAIN_CABLE_"))part=6;
+                    else if(name.starts_with("KAZE_GARAGE_DOOR_")&&std::abs(fn.x)>.9&&id[Garage])part=7;
+                    else if(name=="KAZE_CONTROL_GLASS")part=8;
+                    else if(name=="KAZE_CONTROL_TOWER"||name.starts_with("KAZE_PIT_GARAGE_"))part=9;
+                    else if(name.starts_with("KAZE_STAND_ROOF_"))part=10;
+                    else if(name.starts_with("KAZE_GRANDSTAND_"))part=11;
+                    else if(name.starts_with("KAZE_MOUNTAIN_"))part=12;
+                    else if(name.starts_with("KAZE_CITY_BUILDING_"))part=13;
+                    else if(name=="KAZE_SEA_BRIDGE_DECK")part=14;
+                    else if(name.starts_with("KAZE_ART_ROCK"))part=16;
+                    else if(name.starts_with("KAZE_ART_WINDOWS_"))part=17;
+                    else if(name=="KAZE_START_GANTRY_POST")part=18;
+                    else if(name=="KAZE_START_GANTRY_BEAM")part=19;
+                    else if(name=="KAZE_GRASS_TERRAIN"||name=="KAZE_ART_MAINLAND_GRASS_SLOPES"||name=="KAZE_MAINLAND_GROUND")part=20;
+                    else if(name.starts_with("KAZE_LANDSCAPE_TREE"))part=21;
+                    if(part)b.slot=Kaze+part;
+                }
+                else if(nightAsphalt||name=="APEX_ROAD_RENEWAL"||name=="PIT_CLOCKWISE_ASPHALT")b.material(Asphalt,2.65f,6);
+                else if(name.find("GRASS")!=std::string::npos||name=="Terrain")b.material(Grass,1.95f,4);
+                else if(name.find("KERB")!=std::string::npos)b.material(Kerb,1.13f,2);
+                else if(name=="COURSE_SAND_RUNOFF_SURFACE")b.material(Sand,2.f,4);
+                else if(name=="SOIL_GRAVEL")b.material(Gravel,1.55f,3);
+                else if(name=="APEX190_OPEN_SEA_WATER")b.material(Sea,1.5f,110);
+                else if(name.find("MOUNTAIN")!=std::string::npos)b.material(Rock,2.1f,18);
+                else if(name.find("CONCRETE")!=std::string::npos||name=="TERRACE")b.material(Concrete,1.26f,6);
+                else if(name.find("CANOPY")!=std::string::npos)b.material(Canopy,2,10);
+            }
+            if(pitInk){
+                if(recording)recording->material(0);
+                sceneSurface(0);
+                const float up[]={0,1,0};bgNormal3fv(up);
+                // Join the straight wall-side stripe to both curved ramp edges.
+                if(parkLine&&std::abs(t.vertices[0].x+14.09f)<.001f&&t.vertices[0].z==440){
+                    if(t.vertices[1].z==440){
+                        bgColor4f(.94f,.945f,.915f,1);
+                        auto strip=[&](double x,double z,double u,double w){
+                            const double y=t.vertices[0].y;
+                            Vec a{x-.11,y,z},b{x+.11,y,z},c{u+.11,y,w},d{u-.11,y,w};
+                            for(Vec p:{a,b,c,a,c,d})bgPoint(p);
+                        };
+                        strip(-16.727,440.23,-14,423);
+                        strip(-14,423,-14,333);
+                        strip(-14,333,-14.241,329.49);
+                    }
+                    continue;
+                }
+                for(auto v:t.vertices){
+                    if(parkWord)parkPitPaint(v,name=="PIT IN");
+                    if(parkLine){
+                        // Stop transverse bars at the inside of the painted borders.
+                        if(std::abs(v.z-315)<.18f&&(v.x==-26||v.x==-14))
+                            v.x=v.x==-26?-27.56f:-16.06f;
+                        if(std::abs(v.z-445)<.18f&&v.x==-16.5f)v.x=-17.04f;
+                    }
+                    if(std::min({v.r,v.g,v.b})>.70f)bgColor4f(.94f,.945f,.915f,v.a);
+                    else bgColor4f(v.r,v.g,v.b,v.a);
+                    bgVertex3f(v.x,v.y,v.z);
+                }
+                continue;
+            }
             sceneSurface(material,nightAsphalt?8.f:surface.scale);
-            float normal[]={float(fn.x),float(fn.y),float(fn.z)};glNormal3fv(normal);
+            float normal[]={float(fn.x),float(fn.y),float(fn.z)};bgNormal3fv(normal);
             double shade=1,grassShade=1;
             if(buildingTitlePit){
                 auto anchor=titlePitWorld(race.track,{});auto road=race.track.at(titlePitAlong(race.track));Vec mid{};
@@ -815,9 +2245,11 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                 if(!titlePitAuthored(race.track)&&!surface&&x>-14&&x<-titlePitOffset(race.track)+4&&z>-32&&z<245&&mid.y<anchor.y+16)continue;
             }
             if(CheckpointFlags::animatedName(name)||name.starts_with("APEX_CHECK_FLAG_FRAME_"))continue;
+            if(scene.kind==6&&(name=="GANTRY"||name=="GANTRY_STRIPE"))continue;
             if(scene.kind==0&&(ParkRides::animatedName(name)||(coasterRide.ready()&&CoasterRide::animatedName(name))))continue;
             if(scene.kind==2&&(name.rfind("VR_WHITE_GRID_",0)==0||name.rfind("APEX_START_GRID_",0)==0))continue;
             if(night){
+                const bool indoorSeat=name.starts_with("KAZE_SEATS_")||name.starts_with("KAZE_GRANDSTAND_");
                 const bool window=name.starts_with("KAZE_ART_WINDOWS_");
                 const bool emitter=NightScenery::streetlight(name);
                 const bool gantryLettering=name=="KAZE_GANTRY_NAME";
@@ -854,9 +2286,9 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                         const double sill=.04+.18*((seed>>7)%3);
                         auto point=[&](float x,float y){
                             float k=strength*(.68f+.42f*y);
-                            glColor4f(tint.r*k,tint.g*k,tint.b*k,a.a);
-                            glTexCoord2f(x,y);
-                            v(origin+across*((pane+margin+x*(1.-2*margin))/panes)+up*(sill+y*(.96-sill)));
+                            bgColor4f(tint.r*k,tint.g*k,tint.b*k,a.a);
+                            bgTexCoord2f(x,y);
+                            bgPoint(origin+across*((pane+margin+x*(1.-2*margin))/panes)+up*(sill+y*(.96-sill)));
                         };
                         point(0,0);point(1,0);point(1,1);
                         point(0,0);point(1,1);point(0,1);
@@ -865,30 +2297,41 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                 }
                 for(const auto& p:t.vertices){
                     if(gantryLettering){
-                        glColor4f(.94f,.98f,1.f,p.a);
+                        bgColor4f(.94f,.98f,1.f,p.a);
                     }else if(emitter){
-                        glColor4f(1.f,.85f,.59f,p.a);
+                        bgColor4f(1.f,.85f,.59f,p.a);
                     }else if(bridgeTower){
                         const float height=float(softStep((p.y-9.)/67.));
                         const float face=float(.74+.26*clamp(.55+.45*fn.x-.37*fn.z,0,1));
-                        glColor4f(face*(.83f+.15f*height),face*(.54f+.25f*height),
+                        bgColor4f(face*(.83f+.15f*height),face*(.54f+.25f*height),
                                   face*(.23f+.38f*height),p.a);
                     }else if(bridgeDeck){
                         const float wash=float(.65+.35*std::pow(std::cos((p.x-p.z)*.048),2));
                         const float top=fn.y>.65?.54f:1.f;
-                        glColor4f(.09f*wash*top,.25f*wash*top,.21f*wash*top,p.a);
+                        bgColor4f(.09f*wash*top,.25f*wash*top,.21f*wash*top,p.a);
                     }else if(cable||hanger){
-                        if(cable)glColor4f(.15f,.25f,.37f,p.a);
-                        else glColor4f(.27f,.32f,.39f,p.a);
+                        if(cable)bgColor4f(.15f,.25f,.37f,p.a);
+                        else bgColor4f(.27f,.32f,.39f,p.a);
                     }else{
                         const float light=nightScenery.illumination(p.x,p.y,p.z,nightRoad?NightScenery::roadReach:NightScenery::reach);
                         const float base=nightPaint?.47f:nightAsphalt?.26f:roof?.29f:waterfront?.21f:.22f;
                         const float warm=base+light*(nightPaint?.61f:nightAsphalt?1.12f:.62f);
                         const float blue=base+(nightRoad?.045f:.10f)+light*(nightPaint?.55f:nightAsphalt?.91f:.52f);
-                        glColor4f(std::min(1.f,p.r*warm),std::min(1.f,p.g*(warm*.96f+.025f)),
-                                  std::min(1.f,p.b*blue),p.a);
+                        const float shade=indoorSeat?courseTex::hallLight(p.x,p.z):1.f;
+                        bgColor4f(shade*std::min(1.f,p.r*warm),shade*std::min(1.f,p.g*(warm*.96f+.025f)),
+                                  shade*std::min(1.f,p.b*blue),p.a);
                     }
-                    glVertex3f(p.x,hanger?kazeBridge.hangerHeight(triangleIndex,p.y):p.y,p.z);
+                    if(nightAsphalt&&recording&&courseFX::program){
+                        if(name=="APEX_ROAD_KAZE_MAIN")roadUV(p,true);
+                        else bgTexCoord2f(0,0);
+                    }
+                    if(recording&&recording->slot==courseTex::Kaze+2){
+                        roadUV(p,true);
+                        recording->current.uv[1]=name=="KAZE_SAFETY_WALL"?p.y-wallFeet.at({p.x,p.z}):0.f;
+                    }
+                    float height=hanger?kazeBridge.hangerHeight(triangleIndex,p.y):p.y;
+                    if(openBays&&name=="KAZE_CONTROL_TOWER")height=std::max(17.f,height);
+                    bgVertex3f(p.x,height,p.z);
                 }
                 continue;
             }
@@ -914,7 +2357,18 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
             bool broadTone=(earthSurface||rockSurface)&&!transparent&&name.find("ROAD")==std::string::npos&&name.find("WATER")==std::string::npos&&name.find("BARRIER")==std::string::npos&&name.find("GRID")==std::string::npos;
             Vec patchCenter{};if(broadTone)for(const auto&v:t.vertices)patchCenter=patchCenter+Vec{v.x,v.y,v.z}*(1./3);
             double patch=broadTone?sceneryEarthTone(patchCenter,rockSurface):1.;
+            int cornerIndex=-1;
             for(auto v:t.vertices){
+                ++cornerIndex;
+                if(scene.kind==0&&name.starts_with("APEX_AUTHORED_GUARDRAIL_RAIL_")){
+                    bool foot=postFeet.contains({v.x,v.y,v.z});
+                    parkRailEnd(v,name);
+                    if(foot)v.y=std::min(double(v.y),groundSurfaces[0].roadsideHeight({v.x,v.y,v.z},v.y)-.16);
+                }
+                // The Kaze rail extrusion supplies the posts above deck level.
+                // Keep the original bridge supports below the deck.
+                if(night&&recording&&courseFX::program&&name=="KAZE_ART_GUARDRAIL_SUPPORTS"&&
+                   v.y==std::max({pa.y,pb.y,pc.y}))v.y-=1.04f;
                 if(scene.kind==2&&name=="SUZUKA_RACE_RED_WHITE_KERBS"&&v.r>v.g*1.4f){
                     v.r=.13f;v.g=.29f;v.b=.64f;
                 }
@@ -932,12 +2386,13 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                     }
                 }
                 if(canyonUV){
-                    if(canyonBake)glTexCoord2f(v.r,v.g);
-                    else glTexCoord2f((v.r-.5f)*512,(v.g-.5f)*512);
+                    if(canyonBake)bgTexCoord2f(v.r,v.g);
+                    else bgTexCoord2f((v.r-.5f)*512,(v.g-.5f)*512);
                     constexpr std::array<RGB,9> palette={{{},{},{},{.89f,.73f,.45f},
                         {.91f,.88f,.81f},{.78f,.41f,.24f},{},{.48f,.35f,.24f},{.37f,.46f,.19f}}};
                     const auto base=palette[std::min<size_t>(canyonLayer,palette.size()-1)];
-                    if(canyonBake)v.r=v.g=v.b=v.b;
+                    if(recording&&recording->slot)v.r=v.g=v.b=1.f;
+                    else if(canyonBake)v.r=v.g=v.b=v.b;
                     else {v.r=base.r;v.g=base.g;v.b=base.b;}
                 }
                 if(monacoFacade){
@@ -959,7 +2414,7 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                     const double facing=fn.x*courseSun.x+fn.y*courseSun.y+fn.z*courseSun.z;
                     parkTextureColor(v,parkSlot,.80+.20*std::max(0.,facing),parkAtlas);
                 }
-                else if(name.rfind("APEX_START_HEADER_TEXT_",0)==0)glColor4f(.025f,.055f,.085f,v.a);
+                else if(name.rfind("APEX_START_HEADER_TEXT_",0)==0)bgColor4f(.025f,.055f,.085f,v.a);
                 else if(polished){
                     double facing=fn.x*courseSun.x+fn.y*courseSun.y+fn.z*courseSun.z;
                     int type=(surface.flags>>1)&7;double illumination=type==6?1.:type==2?.92:.48+.48*std::max(0.,facing)+.05*std::min(0.,facing);
@@ -968,20 +2423,85 @@ void drawAuthoredBackground(const CourseScene&scene,const Track& track){
                         illumination=beginnerGrassShade(fn,{courseSun.x,courseSun.y,courseSun.z})*grassPatch;
                     illumination*=std::exp2(scene.look.exposure*.30);
                     auto channel=[&](float c,int i){return float(whiteWallLitChannel(c,illumination*(.85+.15*scene.look.diffuse[i])));};
-                    glColor4f(channel(v.r,0),channel(v.g,1),channel(v.b,2),v.a);
+                    bgColor4f(channel(v.r,0),channel(v.g,1),channel(v.b,2),v.a);
                 }
                 else if(tunnelSurfaceObject){
                     std::array<float,3> key{{v.x,v.y,v.z}};auto it=tunnelCache.find(key);
                     if(it==tunnelCache.end())it=tunnelCache.emplace(key,tunnelWorldLighting(race.track,{v.x,v.y,v.z})).first;
                     auto lit=tunnelSurface({std::min(1.,v.r*tone),std::min(1.,v.g*tone),std::min(1.,v.b*tone)},it->second);
-                    glColor4f(float(lit[0]),float(lit[1]),float(lit[2]),v.a);
+                    bgColor4f(float(lit[0]),float(lit[1]),float(lit[2]),v.a);
                 }
-                else if(whiteWall)glColor4f(float(whiteWallLitChannel(v.r,tone)),float(whiteWallLitChannel(v.g,tone)),float(whiteWallLitChannel(v.b,tone)),v.a);
-                else glColor4f(float(std::min(1.,v.r*tone)),float(std::min(1.,v.g*tone)),float(std::min(1.,v.b*tone)),v.a);
-                glVertex3d(v.x,scene.kind==4?kazeBridge.hangerHeight(triangleIndex,v.y):v.y,v.z);
+                else if(whiteWall)bgColor4f(float(whiteWallLitChannel(v.r,tone)),float(whiteWallLitChannel(v.g,tone)),float(whiteWallLitChannel(v.b,tone)),v.a);
+                else bgColor4f(float(std::min(1.,v.r*tone)),float(std::min(1.,v.g*tone)),float(std::min(1.,v.b*tone)),v.a);
+                if(recording&&courseFX::program&&(scene.kind==0||scene.kind==6)){
+                    int slot=recording->slot;
+                    if(slot==courseTex::PitStructure)bgTexCoord2f(name=="APEX59_STAND_ROOF"||name=="APEX59_PIT_GARAGE_ROOF"?1.f:name=="APEX59_PIT_GARAGE_SLAB"?2.f:0.f,name=="APEX59_PIT_WALL"?1.f:0.f);
+                    if(slot==courseTex::Pier)bgTexCoord2f(name.ends_with("_SIGN")?2:name.ends_with("_FRAME")?1:0,0);
+                    if(slot==courseTex::Tent)bgTexCoord2f(name=="PARK_CIRCUS_LEVEL_FLOOR"?1:0,0);
+                    if(slot==courseTex::Pond&&scene.kind==6)bgTexCoord2f(.5,.5);
+                    else if(slot==courseTex::Pond)bgTexCoord2f((v.x+243.55)/102.14,(v.z-88.22)/84.66);
+                    if(scene.kind==0&&slot==courseTex::Asphalt)bgTexCoord2f(0,0);
+                    if(scene.kind==0&&(slot==courseTex::Verge||slot==courseTex::Gravel)){
+                        auto gap=projectRoad(v,false).second;
+                        float distance=slot==courseTex::Gravel||beginnerOuterVerge||beginnerCompactVerge||beginnerGrassSlope
+                            ?edgeDistance(v):4.f;
+                        // Shared distance also covers the outer grass bank and runoff ends.
+                        bgTexCoord2f(distance,gap);
+                    }else if(slot==courseTex::Kerb)roadUV(v,false);
+                    if(slot==courseTex::Asphalt&&scene.kind==6)roadUV(v,true);
+                    if(scene.kind==6&&(slot==courseTex::Gravel||slot==courseTex::Grass)){
+                        auto it=gravelEnds.find({v.x,v.y,v.z});
+                        bgTexCoord2f(it!=gravelEnds.end()&&it->second?0.f:5.f,5.f);
+                    }
+                    if(scene.kind==6&&slot==courseTex::Canopy){
+                        // Each bay is two triangles with a shared diagonal.
+                        bool second=triangleIndex>0&&scene.triangles[triangleIndex-1].object==t.object;
+                        if(second){
+                            const auto& prev=scene.triangles[triangleIndex-1].vertices;
+                            second=prev[0].x==pa.x&&prev[0].z==pa.z&&prev[2].x==pb.x&&prev[2].z==pb.z;
+                        }
+                        float u=second?float(cornerIndex==1):float(cornerIndex!=0);
+                        float depth=second?float(cornerIndex!=0):float(cornerIndex==2);
+                        bgTexCoord2f(u,depth+(name=="PEARL_CANOPY"?2.f:0.f));
+                    }
+                    if(slot==courseTex::Renewal+2||slot==courseTex::Renewal+3){
+                        roadUV(v,true);
+                        auto& uv=recording->current.uv;
+                        if(slot==courseTex::Renewal+2)uv[1]=v.y-track.at(uv[0]).p.y;
+                        else{
+                            auto lower=[&](auto& q){return q.x==pc.x&&q.z==pc.z&&q.y<pc.y;};
+                            uv[1]=lower(pb)?float(cornerIndex==2):lower(pa)?float(cornerIndex!=0):2.f;
+                        }
+                    }
+                }
+                if(recording&&scene.kind==1&&name=="RICH_DESERT_TUNNEL_BORE"){
+                    Vec uvw;tunnelWorldLighting(track,{v.x,v.y,v.z},&uvw);
+                    bgTexCoord2f(uvw.x,uvw.y);
+                }
+                bgVertex3d(v.x,scene.kind==4?kazeBridge.hangerHeight(triangleIndex,v.y):v.y,v.z);
             }
         }
-        glEnd();
+        if(recording&&pass==0&&!(scene.kind==0&&courseTex::parkTrees.ready())){
+            const auto& trees=courseTex::foliage[scene.kind];
+            for(size_t slot=0;slot<trees.names.size()&&slot<13;slot++){
+                if(!courseTex::id[courseTex::Foliage+slot])continue;
+                recording->material(courseTex::Foliage+slot);
+                for(const auto&t:trees.triangles)if(t.object==slot){
+                    for(const auto&p:t.vertices){
+                        bgColor4f(1,1,1,1);bgTexCoord2f(p.r,p.g);bgVertex3f(p.x,p.y,p.z);
+                    }
+                }
+            }
+        }
+        if(recording){
+            if(tower&&pass==0)towerFittings();
+            recording->pass=-1;
+            recording->count[pass]=recording->data.size()-recording->start[pass];
+            if(pass==0){
+                recording->groupOpaque();
+                if(scene.kind==0&&courseTex::parkTrees.ready())recording->treeDraw.build(recording->data);
+            }
+        }else glEnd();
         if(transparent){glDisable(GL_BLEND);glDepthMask(GL_TRUE);}
     }
     sceneSurface(0);glPopAttrib();glShadeModel(GL_FLAT);
@@ -1032,7 +2552,7 @@ struct RideFrame {
             Vec u{b.x-a.x,b.y-a.y,b.z-a.z},v{c.x-a.x,c.y-a.y,c.z-a.z};
             const Vec normal{u.y*v.z-u.z*v.y,u.z*v.x-u.x*v.z,u.x*v.y-u.y*v.x};
             const int slot=parkTextureSlot(0,scene.names[t.object]);
-            const bool textured=useParkTexture(slot);
+            const bool textured=slot>=0&&slot<7&&courseTex::id[courseTex::Castle+slot];
             const bool brass=polishedCourseMaterials&&scene.names[t.object].ends_with("_GOLD");
             const bool enamel=polishedCourseMaterials&&(scene.names[t.object].ends_with("_IVORY_PAINT")||
                                                        scene.names[t.object].ends_with("_ROYAL_BLUE"));
@@ -1075,7 +2595,15 @@ void drawParkRides(Vec eye){
     for(int transparent=0;transparent<2;transparent++){
         if(transparent){glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);}
         glBegin(GL_TRIANGLES);
+        int active=-1;
         for(const auto&face:wheel.faces[transparent]){
+            int next=face.textured?face.slot:-1;
+            if(active!=next){
+                glEnd();active=next;
+                if(next<0)glDisable(GL_TEXTURE_2D);
+                else{glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[courseTex::Castle+next]);}
+                glBegin(GL_TRIANGLES);
+            }
             sceneSurface(face.surface);
             if(face.hasNormal)glNormal3fv(face.normal.data());
             for(const auto&p:face.vertices){
@@ -1084,7 +2612,7 @@ void drawParkRides(Vec eye){
                 glVertex3d(p.x,p.y,p.z);
             }
         }
-        glEnd();if(transparent){glDisable(GL_BLEND);glDepthMask(GL_TRUE);}
+        glEnd();glDisable(GL_TEXTURE_2D);if(transparent){glDisable(GL_BLEND);glDepthMask(GL_TRUE);}
     }
     sceneSurface(0);
 }
@@ -1117,17 +2645,17 @@ void buildRoadWear(){
     const auto&t=race.track;
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_POLYGON_BIT|GL_LIGHTING_BIT);
     glDisable(GL_LIGHTING);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glDepthMask(GL_FALSE);
-    glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-2,-2);glShadeModel(GL_SMOOTH);glBegin(GL_TRIANGLES);
+    glEnable(GL_POLYGON_OFFSET_FILL);glPolygonOffset(-2,-2);glShadeModel(GL_SMOOTH);if(recording)recording->start[4]=recording->data.size();else glBegin(GL_TRIANGLES);
     for(size_t i=0;i<t.points.size();i++)for(int trace=0;trace<6;trace++){
         double s=i*t.step;auto a=roadWear(t,s,trace),b=roadWear(t,s+t.step,trace);
-        auto vertex=[&](double along,RoadWear mark,double edge){glColor4d(.025,.028,.030,mark.opacity*(std::abs(edge)<.5?1:0));v(t.position(along,mark.lateral+edge*mark.halfWidth)+Vec{0,.025,0});};
+        auto vertex=[&](double along,RoadWear mark,double edge){bgColor4f(.025,.028,.030,mark.opacity*(std::abs(edge)<.5?1:0));bgPoint(t.position(along,mark.lateral+edge*mark.halfWidth)+Vec{0,.025,0});};
         for(int half=0;half<2;half++){
             double lo=half-1,hi=half;
             vertex(s,a,lo);vertex(s+t.step,b,lo);vertex(s+t.step,b,hi);
             vertex(s,a,lo);vertex(s+t.step,b,hi);vertex(s,a,hi);
         }
     }
-    glEnd();glPopAttrib();
+    if(recording)recording->count[4]=recording->data.size()-recording->start[4];else glEnd();glPopAttrib();
 }
 void buildStartGrid(){
     apex_scene_capture::group("APEX_START_GRID_NATIVE");
@@ -1148,22 +2676,32 @@ void buildBoundarySafety(bool distanceDetail){
         const auto& a=t.vertices[0];const auto& b=t.vertices[1];const auto& c=t.vertices[2];
         Vec normal=CourseBoundarySafety::cross({b.x-a.x,b.y-a.y,b.z-a.z},{c.x-a.x,c.y-a.y,c.z-a.z});
         double shade=scenerySunShade(normal);
-        for(const auto& p:t.vertices){glColor3d(p.r*shade,p.g*shade,p.b*shade);glVertex3f(p.x,p.y,p.z);}
+        for(const auto& p:t.vertices){bgColor4f(p.r*shade,p.g*shade,p.b*shade,1);bgVertex3f(p.x,p.y,p.z);}
     };
     const bool separateNear=false;
     (void)distanceDetail;
+    if(recording)recording->start[3]=recording->data.size();
     for(int style=0;style<4;style++){
         sceneSurface(style>=CourseBoundarySafety::Concrete?((1u<<1)|(235u<<16)):((5u<<1)|(195u<<16)|(150u<<24)));
         if(style==CourseBoundarySafety::Tyres&&race.track.kind==1)sceneSurface(0x42100000u);
-        glBegin(GL_TRIANGLES);
+        if(!recording)glBegin(GL_TRIANGLES);
         auto near=mesh.nearTriangles.begin();
         for(size_t i=0;i<mesh.triangles.size();++i){
+            if(!(i%32768)&&audioPump)audioPump();
             const auto& t=mesh.triangles[i];
             if(separateNear&&near!=mesh.nearTriangles.end()&&i==*near){++near;continue;}
-            if(t.object==uint32_t(style))emit(t);
+            if(t.object!=uint32_t(style))continue;
+            if(recording&&courseFX::program&&style==CourseBoundarySafety::Tyres&&race.track.kind==1){
+                const auto& v=t.vertices;
+                auto point=[&](int k){return Vec{v[k].x,v[k].y,v[k].z};};
+                bgColor4f(v[0].r,v[0].g,v[0].b,1);
+                tyreTriangle(recording->desertTyreVertices/3%48,point(0),point(1),point(2));
+                recording->desertTyreVertices+=3;
+            }else emit(t);
         }
-        glEnd();
+        if(!recording)glEnd();
     }
+    if(recording)recording->count[3]=recording->data.size()-recording->start[3];
     sceneSurface(0);glPopAttrib();
 }
 // Authoring already leaves the pit approach clear on these courses.
@@ -1180,7 +2718,9 @@ void prepareCoursePresentation(){
 }
 
 void buildCourse(bool pitView=false,bool titleOnly=false){
+    if(audioPump)audioPump();
     prepareCoursePresentation();
+    if(audioPump)audioPump();
     buildingTitlePit=pitView;
     if(!titleOnly)buildDrivingAssists();
     if(boundarySafetyRevision[race.track.kind]!=coursePreviewRevision){courseBoundarySafety[race.track.kind].prepare(race.track,courseScenes[race.track.kind],groundSurfaces[race.track.kind]);boundarySafetyRevision[race.track.kind]=coursePreviewRevision;}
@@ -1201,12 +2741,14 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
         std::any_of(courseLook.materials.begin(),courseLook.materials.end(),
                     [](const auto& material){return material.flags==weatheredBeginnerAsphalt;});
     bool connectedIntermediatePitExit=custom&&race.track.kind==1&&std::find(courseScenes[1].names.begin(),courseScenes[1].names.end(),"APEX_PIT_DESIGN_EXIT_OUTER_EDGE")!=courseScenes[1].names.end();
+    auto& bg=backgrounds[pitView];bg.clear();
     if(targetList)glDeleteLists(targetList,1);
     buildingScene=true;targetList=glGenLists(1);
     glNewList(targetList,GL_COMPILE);
     apex_scene_capture::group("Ground");if(!custom)quad({-2500,-18,-2500},{-2500,-18,2500},{2500,-18,2500},{2500,-18,-2500},{.64f,.52f,.30f});
     if(custom&&courseScenes[race.track.kind].includesRoad()){
-        drawAuthoredBackground(courseScenes[race.track.kind],race.track);buildBoundarySafety(true);if(race.track.kind!=4){buildStartGrid();buildRoadWear();}glEndList();buildingScene=false;buildingTitlePit=false;return;
+        if(bg.init())recording=&bg;
+        drawAuthoredBackground(courseScenes[race.track.kind],race.track);buildBoundarySafety(true);recording=nullptr;if(race.track.kind!=4){buildStartGrid();if(bg.gen&&bg.bind&&bg.remove&&bg.upload)recording=&bg;buildRoadWear();recording=nullptr;}glEndList();buildingScene=false;buildingTitlePit=false;return;
     }
     Terrain terrain(race.track);
     double minX=0,maxX=0,minZ=0,maxZ=0;
@@ -1221,7 +2763,7 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
         double shade=clamp(.78+.22*std::abs(normal.y)/std::max(.001,length(normal))+.08*normal.x/std::max(.001,length(normal)),.65,1.06);
         landVertex(a,shade);landVertex(b,shade);landVertex(c,shade);
     };
-    if(custom){drawAuthoredBackground(courseScenes[race.track.kind],race.track);buildBoundarySafety(true);}
+    if(custom){if(bg.init())recording=&bg;drawAuthoredBackground(courseScenes[race.track.kind],race.track);buildBoundarySafety(true);recording=nullptr;}
     if(!custom){apex_scene_capture::group("Terrain");glShadeModel(GL_SMOOTH);glBegin(GL_TRIANGLES);
     for(int z=0;z<nz-1;z++)for(int x=0;x<nx-1;x++){
         auto&a=land[z*nx+x];auto&b=land[z*nx+x+1];auto&c=land[(z+1)*nx+x+1];auto&d=land[(z+1)*nx+x];
@@ -1248,8 +2790,9 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
     const auto& scenery=courseScenes[race.track.kind];
     const bool authoredDesertVerge=custom&&race.track.kind==1&&
         std::find(scenery.names.begin(),scenery.names.end(),"APEX_COURSE2_BANKED_PREVIEW_EDGES")!=scenery.names.end();
-    const bool canyonRoadBake=false;
+    const bool canyonRoadBake=race.track.kind==1&&courseTex::id[courseTex::Desert+10];
     for(int i=0;i<n;i++){
+        if(!(i%128)&&audioPump)audioPump();
         apex_scene_capture::group("ROAD");double s=i*step,desert=terrain.desertAt(s);
         auto point=[&](double along,double lateral,double lift=0){Vec p=race.track.position(along,lateral*race.track.widthAt(along)/14);p.y+=lift;return p;};
         // Flat verge over the continuous heightfield; colors blend over ~350 m.
@@ -1318,6 +2861,8 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
             const uint32_t roughness=race.track.kind==0?145u:230u;
             sceneSurface(weatheredRoad?0x41060000u:(2u<<1)|(6u<<4)|(roughness<<16),9);
         }
+        GLuint pavement=canyonRoadBake?courseTex::id[courseTex::Desert+10]:courseTex::id[courseTex::Asphalt];
+        if(pavement&&race.track.kind<=1){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,pavement);}
         if(canyonRoadBake)sceneSurface(0x6a000084u);
         RGB asphalt=i%2?RGB{.39f,.40f,.41f}:RGB{.405f,.415f,.425f};
         if(race.track.kind<=1){
@@ -1327,18 +2872,27 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
             if(race.track.kind==1)
                 asphalt=(i/3)%2?RGB{.385f,.358f,.325f}:RGB{.395f,.368f,.335f};
             if(weatheredRoad)asphalt=(i/3)%2?RGB{.375f,.373f,.363f}:RGB{.381f,.379f,.369f};
-            if(canyonRoadBake)asphalt={1,1,1};
+            if(courseFX::program&&bg.upload&&bg.gen&&bg.bind&&bg.remove&&
+               (race.track.kind==0||(canyonRoadBake&&n==768))){
+                bg.road(race.track,i,canyonRoadBake?RGB{1,1,1}:asphalt);
+            }else{
+            if(pavement)asphalt={1,1,1};
             for(int band=0;band<2;band++)litRoadQuad(race.track,s,s+step,-7+band*7,-7+(band+1)*7,
                                                     0,asphalt,i%2!=0,false,canyonRoadBake);
+            }
         }else for(int band=0;band<4;band++)litRoadQuad(race.track,s,s+step,-7+band*3.5,-7+(band+1)*3.5,0,asphalt);
-        sceneSurface(0);
+        glDisable(GL_TEXTURE_2D);sceneSurface(0);
         for(int side:{-1,1}){
             RGB curb=(i/2)%2?RGB{.96f,.94f,.86f}:RGB{.85f,.18f,.12f};
             if(!authoredBeginnerRoadStyle&&!((pitView||titlePitAuthored(race.track))&&side*titlePitOffset(race.track)>0&&titlePitRoadOpening(race.track,s))){
                 if(custom&&race.track.kind==1){
-                    sceneSurface(0x42110000u);
+                    if(courseTex::id[courseTex::Kerb]){
+                        glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[courseTex::Kerb]);
+                    }
+                    float dirt=.86f+.085f*std::sin(i*4.72f);
+                    curb={curb.r*dirt+.052f,curb.g*dirt+.043f,curb.b*dirt+.028f};
                     litRoadQuad(race.track,s,s+step,side*7,side*7.59,.06,curb,false,true);
-                    litRoadQuad(race.track,s,s+step,side*7.59,side*7.7,.06,curb,false,true);
+                    litRoadQuad(race.track,s,s+step,side*7.59,side*7.7,.06,curb,false,true);glDisable(GL_TEXTURE_2D);
                     sceneSurface(0);
                 }else litRoadQuad(race.track,s,s+step,side*7,side*7.7,.02,curb);
             }
@@ -1419,7 +2973,7 @@ void buildCourse(bool pitView=false,bool titleOnly=false){
     // Authored white start paint replaces the fallback checker grid.
     bool authoredStartPaint=custom&&std::find(courseScenes[race.track.kind].names.begin(),courseScenes[race.track.kind].names.end(),"APEX_START_FINISH_WHITE_LINE")!=courseScenes[race.track.kind].names.end();
     if(!authoredStartPaint)for(int x=0;x<14;x++)for(int z=0;z<2;z++){double s=z*.9;quad(race.track.position(s,(x-7)*race.track.widthAt(s)/14)+Vec{0,.045,0},race.track.position(s+.9,(x-7)*race.track.widthAt(s+.9)/14)+Vec{0,.045,0},race.track.position(s+.9,(x-6)*race.track.widthAt(s+.9)/14)+Vec{0,.045,0},race.track.position(s,(x-6)*race.track.widthAt(s)/14)+Vec{0,.045,0},(x+z)%2?RGB{.95f,.95f,.9f}:RGB{.06f,.08f,.09f});}
-    buildStartGrid();buildRoadWear();glEndList();
+    buildStartGrid();if(bg.gen&&bg.bind&&bg.remove&&bg.upload)recording=&bg;buildRoadWear();recording=nullptr;glEndList();
     apex_scene_capture::group("GATE_TEMPLATE");
     for(int gate=0;gate<4;gate++){
         if(gateLists[gate])glDeleteLists(gateLists[gate],1);
@@ -1468,17 +3022,19 @@ static void drawTyreFace(const float* a,const float* b,float side,float r,float 
         {.53f,.135f,-.86f,.065f}, {.46f,.112f,.42f,.24f},
         {.24f,.112f,0,.17f}, {.19f,.024f,.72f,.32f}, {0,.024f,0,.145f}
     };
+    float faceFinish=11.f;
     auto emit=[&](const float* p,const Ring& ring){
         const float radius=std::hypot(p[1],p[2]);
         const float y=p[1]/radius,z=p[2]/radius;
         float n[]={side*std::sqrt(1-ring.slope*ring.slope),y*ring.slope,z*ring.slope};
         glNormal3fv(n);
-        glTexCoord2f(y*ring.size,z*ring.size);
+        glTexCoord3f(y*ring.size,z*ring.size,faceFinish);
         glColor3f(ring.tone,ring.tone,ring.tone);
         if(ring.size==1)glVertex3fv(p); // Keep the deformed outer boundary.
         else glVertex3f(x-side*r*ring.depth,y*r*ring.size,z*r*ring.size);
     };
     for(int j=0;j+1<int(sizeof(rings)/sizeof(rings[0]));++j){
+        faceFinish=j<2?11.f:12.f;
         sceneSurface(j<2?0xff000050u:0xff000060u);
         const auto& outer=rings[j];
         const auto& next=rings[j+1];
@@ -1511,7 +3067,7 @@ struct ScuffedWheel {
             const float angle=.2f+1.37f*f;
             const float radial=std::cos(angle)/r[k];
             float n[]={side*std::sin(angle),p[1]*radial,p[2]*radial};
-            glNormal3fv(n);glTexCoord2f(0,f);glVertex3fv(p);
+            glNormal3fv(n);glTexCoord3f(0,f,10.f);glVertex3fv(p);
         }
         return true;
     }
@@ -1555,7 +3111,11 @@ void buildDamageParts(int kind,const std::vector<GLuint>& textures){
                 for(const auto* t:batches[batch]){
                     const auto& rgb=t->rgb;
                     const float hi=std::max({rgb[0],rgb[1],rgb[2]}),lo=std::min({rgb[0],rgb[1],rgb[2]});
-                    sceneSurface(part<4&&(batch||hi-lo>.08f||lo>.65f||darkBodyPaint(kind,rgb.data()))?0xff00000eu:rubber);
+                    const bool painted=part<4&&(batch||hi-lo>.08f||lo>.65f||darkBodyPaint(kind,rgb.data()));
+                    sceneSurface(painted?0xff00000eu:rubber);
+                    // Use the same tread and sidewall materials as the intact wheels.
+                    const float finish=rubber?(rubber==0xff000020u?8.f:9.f):(batch?4.f:0.f)+(painted?1.f:0.f);
+                    glTexCoord3f(0,0,0);
                     color(batch?RGB{1,1,1}:RGB{rgb[0],rgb[1],rgb[2]});
                     if(!batch&&wheel.drawInboard(t->position.data()))continue;
                     std::array<DamagePanelVertex,3> triangle{};
@@ -1573,7 +3133,7 @@ void buildDamageParts(int kind,const std::vector<GLuint>& textures){
                     }
                     drawDamagePanelHalf(triangle,CarDamageMesh::hasSide(part)?int(side):-1,[&](const auto& vertex){
                         glNormal3fv(vertex.normal.data());
-                        if(batch)glTexCoord2f(vertex.uv[0],vertex.uv[1]);
+                        glTexCoord3f(vertex.uv[0],vertex.uv[1],finish);
                         glVertex3fv(vertex.position.data());
                     });
                 }
@@ -1657,7 +3217,7 @@ static bool drawInnerTyre(const apex::MeshTriangle& t,float pivotX,bool front){
         const float axial=dr*(front?u:.3f+1.4f*t0);
         const float radial=std::abs(dx)*(front?1-v:2*(1-t0));
         const float inv=1/std::hypot(axial,radial);
-        glTexCoord2f(0,t0);
+        glTexCoord3f(0,t0,10.f);
         float normal[]={(mirror?-side:side)*axial*inv,y*radial*inv,z*radial*inv};
         glNormal3fv(normal);
         const float x=x0+dx*u;
@@ -1923,6 +3483,7 @@ void buildCars(){
             color(batch?RGB{1,1,1}:col);
             if(group&&!batch&&!detail&&!mesh.liveryFaces.empty()&&
                drawInnerTyre(t,mesh.pivots[group-1][0],innerX!=0))continue;
+            float finish=rubber?(rubber==0xff000020u?8.f:9.f):(batch?4.f:0.f)+(hardware?2.f:(paint||numeral||noseSkin)?1.f:0.f);
             if(half<0){
                 for(int i=0;i<3;i++){
                     const float* point=t.vertices+i*3;
@@ -1934,8 +3495,8 @@ void buildCars(){
                         float lateral[]={innerX>0?-1.f:1.f,0,0};
                         glNormal3fv(lateral);
                     }else glNormal3fv(mesh.cornerNormals.empty()?t.normal:mesh.cornerNormals[triangleIndex].data()+i*3);
-                    if(batch)glTexCoord2f(mesh.liveryFaces[triangleIndex].uv[i*2],mesh.liveryFaces[triangleIndex].uv[i*2+1]);
-                    if(flap)glTexCoord2f(t.vertices[i*3],t.vertices[i*3+1]);
+                    if(batch)glTexCoord3f(mesh.liveryFaces[triangleIndex].uv[i*2],mesh.liveryFaces[triangleIndex].uv[i*2+1],finish);
+                    else glTexCoord3f(0,0,finish);
                     const float* p=t.vertices+i*3;
                     glVertex3f(nose?wingRootX(p):p[0],p[1],p[2]);
                 }
@@ -1950,7 +3511,7 @@ void buildCars(){
                 }
                 drawDamagePanelHalf(triangle,half,[&](const auto& vertex){
                     glNormal3fv(vertex.normal.data());
-                    if(batch||flap)glTexCoord2f(vertex.uv[0],vertex.uv[1]);
+                    glTexCoord3f(vertex.uv[0],vertex.uv[1],finish);
                     glVertex3fv(vertex.position.data());
                 });
             }
@@ -2016,7 +3577,7 @@ void drawCarContactShadow(const std::vector<Vec>& wheels,double floor,double lif
         return points;
     }();
     constexpr std::array radii{0.,.52,.80,1.};
-    constexpr std::array alpha{.44,.39,.18,0.};
+    constexpr std::array alpha{.54,.45,.20,0.};
     const double middle=(front+rear)*.5,halfLength=(front-rear)*.5+.62;
     glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT|GL_LIGHTING_BIT);
     glDisable(GL_LIGHTING);glDisable(GL_TEXTURE_2D);glDisable(GL_CULL_FACE);
@@ -2044,7 +3605,7 @@ void drawCarContactShadow(const std::vector<Vec>& wheels,double floor,double lif
         return points;
     }();
     for(const Vec& w:wheels)for(size_t j=0;j<patch.size();j++){
-        glColor4d(.01,.012,.018,.78*strength*weight);
+        glColor4d(.01,.012,.018,.88*strength*weight);
         glVertex3d(w.x,floor,w.z);
         glColor4d(.01,.012,.018,0);
         for(size_t k:{j,j+1}){
@@ -2064,6 +3625,29 @@ void drawVehicle(int i,const Car&c,double tunnel=0,bool cockpitFront=false,Vec l
     if((nightWorldLighting||contactWeight>0.)&&!showroom&&!toonRenderer.maskDrawing)
         drawCarContactShadow(wheelGroundContacts[kind],shadowFloor+.028-roadBump(c),c.crashHeight+shadowLift,nightWorldLighting?1.:contactWeight);
 
+    auto shadowPose=[&](){
+        if(lowDetail){
+            glCallList(farShadowLists[kind]);
+        }else{
+        glPushMatrix();glRotated(c.roll*180/apex::pi,0,0,1);glRotated(c.pitch*180/apex::pi,1,0,0);glCallList(emptyCockpit?ceremonyShadowLists[kind]:shadowLists[kind][0]);glPopMatrix();
+        for(size_t group=1;group<=mesh.pivots.size();group++){
+            if(pit&&pitMotion.loaded()&&pitMountedWheel(pit->time,int(group)-1)==PitMountedWheel::None)continue;
+            const auto&p=mesh.pivots[group-1];auto w=pit&&!pitMotion.loaded()?pitWheelPose(pit->time,int(group)-1,2.05-std::abs(p[0])):PitWheelPose{};if(!w.visible)continue;glPushMatrix();glTranslatef(p[0]+(p[0]<0?-1:1)*w.offset,p[1]+w.raised*(.90-p[1]-c.crashHeight),p[2]+w.zOffset);
+            if(double steer=hubSteer(c,group-1,mesh.pivots.size()))glRotated(steer*180/apex::pi,0,1,0);
+            widenFrontTyre(kind,group-1);
+            glRotated(shownTireAngle*180/apex::pi,1,0,0);
+            glCallList(shadowLists[kind][group]);glPopMatrix();
+        }
+        }
+    };
+    const bool playerShade=i==vehicleRenderPlayer&&courseFX::program&&courseFX::sun&&courseFX::sun->depth&&
+        fixedCourseShadowsEnabled&&!showroom&&!lowDetail&&!toonRenderer.maskDrawing&&tunnel==0&&
+        (race.phase==Phase::Racing||race.phase==Phase::Countdown||raceReplay.playing);
+    const bool self=playerShade&&directionalShadow&&!pit&&courseFX::vehicleShadow(localSun,carEnvelopeRadius[kind]+.12,[&]{
+        glRotated(c.visualPitch*180/apex::pi,1,0,0);
+        glRotated(c.visualRoll*180/apex::pi,0,0,1);
+        shadowPose();
+    });
     if(directionalShadow){glDepthMask(GL_FALSE);
     if(shadowStencil){glEnable(GL_STENCIL_TEST);glStencilMask(0xff);glStencilFunc(GL_NOTEQUAL,1,0xff);glStencilOp(GL_KEEP,GL_KEEP,GL_REPLACE);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);glColor4f(.025f,.035f,.045f,float(.64*(1-.9*tunnel)));}
     else{glDisable(GL_BLEND);glColor3f(.10f,.12f,.14f);}
@@ -2072,19 +3656,7 @@ void drawVehicle(int i,const Car&c,double tunnel=0,bool cockpitFront=false,Vec l
     auto projection=sunlightProjection(localSun);
     glPushMatrix();glTranslated(0,shadowFloor+.028-roadBump(c),0);glMultMatrixd(projection.data());
     glTranslated(0,c.crashHeight+roadBump(c)+shadowLift,0);glRotated(c.visualPitch*180/apex::pi,1,0,0);glRotated(c.visualRoll*180/apex::pi,0,0,1);
-    if(lowDetail){
-        glCallList(farShadowLists[kind]);
-    }else{
-    glPushMatrix();glRotated(c.roll*180/apex::pi,0,0,1);glRotated(c.pitch*180/apex::pi,1,0,0);glCallList(emptyCockpit?ceremonyShadowLists[kind]:shadowLists[kind][0]);glPopMatrix();
-    for(size_t group=1;group<=mesh.pivots.size();group++){
-        if(pit&&pitMotion.loaded()&&pitMountedWheel(pit->time,int(group)-1)==PitMountedWheel::None)continue;
-        const auto&p=mesh.pivots[group-1];auto w=pit&&!pitMotion.loaded()?pitWheelPose(pit->time,int(group)-1,2.05-std::abs(p[0])):PitWheelPose{};if(!w.visible)continue;glPushMatrix();glTranslatef(p[0]+(p[0]<0?-1:1)*w.offset,p[1]+w.raised*(.90-p[1]-c.crashHeight),p[2]+w.zOffset);
-        if(double steer=hubSteer(c,group-1,mesh.pivots.size()))glRotated(steer*180/apex::pi,0,1,0);
-        widenFrontTyre(kind,group-1);
-        glRotated(shownTireAngle*180/apex::pi,1,0,0);
-        glCallList(shadowLists[kind][group]);glPopMatrix();
-    }
-    }
+    shadowPose();
     glPopMatrix();glDisable(GL_BLEND);glDisable(GL_STENCIL_TEST);glDepthMask(GL_TRUE);}
     glPushMatrix();glTranslated(0,c.crashHeight,0);glRotated(c.visualPitch*180/apex::pi,1,0,0);glRotated(c.visualRoll*180/apex::pi,0,0,1);
     glEnable(GL_LIGHTING);glEnable(GL_LIGHT0);glEnable(GL_COLOR_MATERIAL);glColorMaterial(GL_FRONT_AND_BACK,GL_AMBIENT_AND_DIFFUSE);
@@ -2110,11 +3682,20 @@ void drawVehicle(int i,const Car&c,double tunnel=0,bool cockpitFront=false,Vec l
         const auto part=static_cast<DamagePart>(CarDamageLists::sections[panel]-1);
         damagePanels[panel-1]=damagePartList(kind,c.damage,part,std::max(0,CarDamageLists::halves[panel]));
     }
-    if(std::any_of(damagePanels.begin(),damagePanels.end(),[](GLuint list){return list!=0;})){
+    const bool damagedBody=std::any_of(damagePanels.begin(),damagePanels.end(),[](GLuint list){return list!=0;});
+    const bool racing=race.phase==Phase::Racing||race.phase==Phase::Countdown;
+    // Keep the original daylight pass selection. Kaze also lights damaged panels.
+    const bool coat=courseFX::program&&!lowDetail&&!showroom&&!toonRenderer.maskDrawing&&
+        (race.track.kind==4
+            ? (racing||raceReplay.playing)&&tunnel==0&&(!cockpitFront||i==vehicleRenderPlayer)
+            : (!cockpitFront||playerShade)&&(playerShade||(racing&&!raceReplay.playing&&!damagedBody)));
+    if(coat)courseFX::body(self);
+    if(damagedBody){
         glCallList(fixed[emptyCockpit||cockpitFront?fixed.size()-1:0]);
         for(size_t panel=0;panel<damagePanels.size();panel++)
             glCallList(damagePanels[panel]?damagePanels[panel]:fixed[panel+1]);
     }else glCallList((emptyCockpit||cockpitFront)?ceremonyCarLists[kind][number]:lowDetail?farCarLists[kind][number][0]:carLists[kind][number][0]);
+    if(coat)courseFX::end();
     if(!showroom&&!lowDetail&&!cockpitFront&&!toonRenderer.maskDrawing)drawVehicleName(mesh,kind,number+1,driverLabel(i),bodyPaint(kind,number));
     if(cockpitFront)glDisable(GL_CLIP_PLANE0);
     if(cockpitFront){
@@ -2145,16 +3726,23 @@ void drawVehicle(int i,const Car&c,double tunnel=0,bool cockpitFront=false,Vec l
     }
     if(cockpitFront)glLightModelfv(GL_LIGHT_MODEL_AMBIENT,carAmbient);
     glPopMatrix();
+    // The night course has no static sun map. Its tyres still need the
+    // surface shader, including for the player in each split-screen pane.
+    const bool wheelCoat=race.track.kind==4?(coat&&i==vehicleRenderPlayer):playerShade;
+    if(wheelCoat){courseFX::body(self);glTexCoord3f(0,0,0);}
     if(!lowDetail)drawSuspension(kind,c);
+    auto wheelDamage=c.damage;
+    if(scuffPreview)wheelDamage.tyreScuffs=0xff;
     for(size_t group=1;group<=mesh.pivots.size();group++){
         if(pit&&pitMotion.loaded()&&pitMountedWheel(pit->time,int(group)-1)==PitMountedWheel::None)continue;
         const auto&pivot=mesh.pivots[group-1];auto w=pit&&!pitMotion.loaded()?pitWheelPose(pit->time,int(group)-1,2.05-std::abs(pivot[0])):PitWheelPose{};if(!w.visible)continue;glPushMatrix();glTranslatef(pivot[0]+(pivot[0]<0?-1:1)*w.offset,pivot[1]+w.raised*(.90-pivot[1]-c.crashHeight),pivot[2]+w.zOffset);
         if(double steer=hubSteer(c,group-1,mesh.pivots.size()))glRotated(steer*180/apex::pi,0,1,0);
         widenFrontTyre(kind,group-1);
         glRotated(shownTireAngle*180/apex::pi,1,0,0);
-        const GLuint damaged=showDamage?damagePartList(kind,c.damage,CarDamageMesh::wheelPart(group-1,mesh.pivots.size())):0;
+        const GLuint damaged=showDamage?damagePartList(kind,wheelDamage,CarDamageMesh::wheelPart(group-1,mesh.pivots.size())):0;
         glCallList(damaged?damaged:lowDetail?farCarLists[kind][number][group]:carLists[kind][number][group]);glPopMatrix();
     }
+    if(wheelCoat)courseFX::end();
     glPopMatrix();glDisable(GL_COLOR_MATERIAL);glDisable(GL_LIGHTING);glDisable(GL_NORMALIZE);glLightModeli(GL_LIGHT_MODEL_TWO_SIDE,GL_FALSE);
     GLfloat sceneAmbient[]={.34f,.34f,.34f,1};glLightModelfv(GL_LIGHT_MODEL_AMBIENT,sceneAmbient);
 }
@@ -2605,6 +4193,84 @@ void pitFigureLimb(Vec a,Vec b,double r0,double r1,RGB col){
         float shade=.78f+.055f*(k%4);quad(a+d0*r0,a+d1*r0,b+d1*r1,b+d0*r1,{col.r*shade,col.g*shade,col.b*shade});
     }
 }
+namespace courseTex {
+constexpr RGB visitorShirts[]={{.92f,.16f,.09f},{.04f,.49f,.63f},{.94f,.68f,.09f},
+    {.88f,.91f,.95f},{.26f,.28f,.71f},{.12f,.64f,.43f},{.96f,.52f,.08f},{.17f,.35f,.76f},
+    {.72f,.13f,.24f},{.93f,.85f,.67f},{.35f,.23f,.59f},{.08f,.55f,.62f}};
+constexpr RGB complexion[]={{.95f,.69f,.50f},{.70f,.41f,.25f},{.97f,.77f,.61f},{.49f,.28f,.17f}};
+void visitorBody(int i){
+    RGB skin=complexion[i%4],shirt=visitorShirts[i],hair=i%3==1?RGB{.31f,.15f,.065f}:RGB{.105f,.073f,.063f};
+    RGB jeans=i%3==0?RGB{.13f,.17f,.24f}:RGB{.17f,.25f,.36f},white{.94f,.94f,.91f};
+    for(int side:{-1,1}){
+        Vec ankle{side*.15,.085,.055*side},knee{side*.123,.49,.055},hip{side*.095,.92,0};
+        pitFigureLimb(ankle,knee,.064,.082,jeans);
+        pitFigureLimb(knee,hip,.082,.10,jeans);
+        stoneEllipsoid(ankle+Vec{0,-.02,.048},.084,.067,.148,white);
+    }
+    stoneEllipsoid({0,.915,0},.195,.12,.139,jeans);
+    pitFigureLimb({0,.918,0},{0,1.38,0},.208,.247,shirt);
+    stoneEllipsoid({0,1.36,0},.234,.107,.143,shirt);
+    pitFigureLimb({0,1.42,0},{0,1.56,0},.076,.065,skin);
+    stoneEllipsoid({0,1.45,0},.115,.023,.11,white);
+    if(i%2==0)pitFigureLimb({0,1.149,0},{0,1.208,0},.233,.239,white);
+    glPushMatrix();glTranslated(0,1.635,.024);glRotated(i%2?12:-9,0,1,0);
+    stoneEllipsoid({0,0,0},.132,.165,.132,skin);
+    stoneEllipsoid({0,.068,-.033},.147,.126,.138,hair);
+    if(i%3==1)stoneEllipsoid({0,-.064,-.12},.153,.21,.083,hair);
+    for(int side:{-1,1}){
+        stoneEllipsoid({side*.124,-.008,0},.024,.038,.024,skin);
+        stoneEllipsoid({side*.047,.002,.124},.014,.018,.011,hair);
+    }
+    stoneEllipsoid({0,-.033,.13},.018,.021,.018,skin);
+    stoneEllipsoid({0,-.077,.111},.032,.009,.008,{.44f,.13f,.09f});
+    if(i%3==0){
+        stoneEllipsoid({0,.119,-.004},.155,.103,.156,shirt);
+        stoneEllipsoid({0,.088,.132},.145,.015,.112,shirt);
+    }
+    glPopMatrix();
+}
+void drawBridgeVisitors(Vec eye,Vec target){
+    if(!bridgeReady||race.track.kind!=0||forceProceduralScene)return;
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glDisable(GL_LIGHTING);glDisable(GL_TEXTURE_2D);glDisable(GL_BLEND);glDisable(GL_CULL_FACE);
+    glDisable(GL_ALPHA_TEST);glDepthMask(GL_TRUE);
+    for(int i=0;i<12;i++){
+        Vec foot=bridgeFeet[i],delta=foot+Vec{0,1,0}-eye;
+        if(length(delta)>265||delta.x*(target.x-eye.x)+delta.z*(target.z-eye.z)<0)continue;
+        glPushMatrix();glTranslated(foot.x,foot.y,foot.z);
+        glRotated((i<6?77:96)+(i%2?6:-6),0,1,0);
+        double scale=1.04+.017*((i*3+1)%4);
+        glScaled(scale,scale,scale);
+        if(visitorLists)glCallList(visitorLists+i);else visitorBody(i);
+        const double phase=parkRideTime*(4.5+.25*(i%5))+2.37*i;
+        const RGB skin=complexion[i%4],shirt=visitorShirts[i];
+        for(int side:{-1,1}){
+            Vec shoulder{.20*side,1.365,0},elbow,wrist;
+            if(i%3==1){
+                // Hands meet at the chest; the elbows stay below the shoulders.
+                double spread=.122+.068*std::cos(phase*1.8);
+                elbow={side*.276,1.15,.21};
+                wrist={side*spread,1.35,.36};
+            }else if(side==(i%2?1:-1)){
+                double wave=.47*std::sin(phase);
+                elbow={side*.39,1.58,.11};
+                wrist=elbow+Vec{.29*std::sin(wave),.29*std::cos(wave),.04};
+            }else{
+                elbow={side*.268,1.09,.107};
+                wrist={side*.24,.95,.36};
+            }
+            Vec cuff=shoulder+(elbow-shoulder)*.69;
+            stoneEllipsoid(shoulder,.088,.096,.096,shirt);
+            pitFigureLimb(shoulder,cuff,.09,.078,shirt);
+            pitFigureLimb(cuff,elbow,.063,.058,skin);
+            pitFigureLimb(elbow,wrist,.058,.043,skin);
+            stoneEllipsoid(wrist,.055,.079,.046,skin);
+        }
+        glPopMatrix();
+    }
+    glPopAttrib();
+}
+}
 void drawSideHostess(Vec foot,double time,int model,const SideHostess::Pose*authored=nullptr,double angle=26,bool alignFloor=true){
  model=std::clamp(model,0,2);auto pose=authored?*authored:sideHostess.pose(model,time);
  if(characterDesign.loaded()){CharacterDesign::Pose parts;for(int i=0;i<16;i++)parts[i]=pose[i]*CharacterDesign::inverseRigid(sideHostess.models[model].inverseBind[i]);double floor=alignFloor?(podiumPeopleRendering?.016:titlePitAuthored(race.track)?.065:0):0;foot.y+=floor;drawCharacterDesign(model==1?2:3,parts,foot,angle*apex::pi/180,0,{1,1,1});return;}
@@ -2903,12 +4569,13 @@ void drawCar(int i,bool cockpitFront=false,double chaseCorrection=0){
             if(std::abs(c.d-center)<4.2)pitFloor=.065;
         }
     }
-    constexpr double detailRange=180.;
+    // Limit distant-car work only when sustained misses exhaust the 60 Hz budget.
+    const double detailRange=35.-10.*sceneLoad;
     const double distance=length(pos-vehicleRenderEye);
     const float opacity=vehicleShadowOpacity(i);
     bool lowDetail=farVehicleLOD&&i!=vehicleRenderPlayer&&!servicing&&!CrashSupportMesh::active(c)&&distance>(race.party&&cup.count>1?45.:detailRange);
     if(cockpitFront){auto shake=cockpitImpactVibration(runTime,cameraJolt[i]);display.pitch+=shake.x;display.roll+=shake.z;}
-    drawVehicle(i,display,light.interior,cockpitFront,sunlightInFrame(p.yaw+body,contact.pitch,contact.bank),servicing?&pit:nullptr,pitFloor-contact.crashLift*std::cos(contact.pitch)*std::cos(contact.bank),contact.crashLift*std::cos(contact.pitch)*std::cos(contact.bank),lowDetail,false,false,true,opacity,.79*opacity*(1.-softStep((distance-12.)/20.)));glPopMatrix();
+    drawVehicle(i,display,light.interior,cockpitFront,sunlightInFrame(p.yaw+body,contact.pitch,contact.bank),servicing?&pit:nullptr,pitFloor-contact.crashLift*std::cos(contact.pitch)*std::cos(contact.bank),contact.crashLift*std::cos(contact.pitch)*std::cos(contact.bank),lowDetail,false,false,true,opacity,(i==vehicleRenderPlayer?.86:.52)*(1.-softStep((distance-12.)/20.)));glPopMatrix();
     for(int slot=0;slot<4;slot++)glDisable(GL_LIGHT1+slot);
     glLightfv(GL_LIGHT0,GL_DIFFUSE,sceneDiffuse());
 }
@@ -3258,8 +4925,12 @@ void buildClouds(){
 void drawClouds(Vec eye,bool showSun,const CourseEnvironment* environment){
     // Camera-centred panorama: direction/pitch follow the view; no parallax or sprites.
     glDisable(GL_LIGHTING);glDisable(GL_FOG);glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);
-    glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,cloudTexture);glDisable(GL_BLEND);glColor3f(1,1,1);
+    glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,race.track.kind==0&&courseTex::id[courseTex::Sky]?courseTex::id[courseTex::Sky]:cloudTexture);glDisable(GL_BLEND);glColor3f(1,1,1);
     glShadeModel(GL_SMOOTH);
+    const bool parkSky=courseFX::program&&race.track.kind==0&&courseTex::id[courseTex::Clouds]&&courseTex::id[courseTex::Islands];
+    const bool desertSky=courseFX::program&&race.track.kind==1&&courseTex::id[courseTex::Mesa];
+    if(parkSky)courseFX::begin(10,courseTex::Clouds,courseTex::Islands,courseTex::Sea,eye);
+    if(desertSky)courseFX::begin(11,courseTex::Mesa,0,0,eye);
     bool mesas=false,coast=false,parkPhoto=false;
     coast=coast||parkPhoto;
     if(coast)sceneSurface(parkPhoto?0x41140000u:0x41100000u);
@@ -3272,11 +4943,11 @@ void drawClouds(Vec eye,bool showSun,const CourseEnvironment* environment){
         double tint=1-softStep(clamp(elevation/.24,0,1));
         if(environment)glColor3d(1,.98-.05*tint,.94-.12*tint);
         else glColor3d(1-.14*tint,1-.06*tint,1);
-        glTexCoord2d(u,clamp(elevation/(apex::pi/2),0,1));
+        glTexCoord2d(u,race.track.kind==0&&courseTex::id[courseTex::Sky]?clamp(.72-elevation*.95,0,1):clamp(elevation/(apex::pi/2),0,1));
         v(eye+Vec{std::sin(a)*std::cos(elevation)*800,std::sin(elevation)*800,std::cos(a)*std::cos(elevation)*800});
     };
     for(int j=0;j<rings;j++)for(int i=0;i<sectors;i++){vertex(i,j);vertex(i+1,j);vertex(i+1,j+1);vertex(i,j+1);}
-    glEnd();sceneSurface(0);glDisable(GL_TEXTURE_2D);
+    glEnd();if(parkSky||desertSky)courseFX::end();sceneSurface(0);glDisable(GL_TEXTURE_2D);
     if(race.track.kind==6){
         // 0.5 degree GSI samples around the crossover, ordered by game yaw.
         static constexpr float skyline[2][720]={
@@ -3376,14 +5047,18 @@ void drawClouds(Vec eye,bool showSun,const CourseEnvironment* environment){
 }
 void drawNightSky(Vec eye){
     glPushAttrib(GL_ALL_ATTRIB_BITS);glDisable(GL_LIGHTING);glDisable(GL_FOG);glDisable(GL_DEPTH_TEST);glDepthMask(GL_FALSE);glDisable(GL_TEXTURE_2D);glDisable(GL_BLEND);glShadeModel(GL_SMOOTH);
+    if(courseTex::id[courseTex::Bay]){glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,courseTex::id[courseTex::Bay]);}
+    bool bayFX=courseFX::program&&courseTex::id[courseTex::Bay];
+    if(bayFX)courseFX::begin(14,courseTex::Bay,0,0,eye);
     glBegin(GL_QUADS);auto skyVertex=[&](int j,int k){
         double a=j*2*apex::pi/64,e=-apex::pi/2+k*apex::pi/16;
         const double horizon=std::exp(-3.4*std::abs(std::sin(e)));
-        glColor3d(.007+.033*horizon,.014+.049*horizon,.049+.066*horizon);
+        if(courseTex::id[courseTex::Bay]){glColor3f(1,1,1);glTexCoord2d(j/64.,clamp(.69-e*.95,0,1));}else glColor3d(.007+.033*horizon,.014+.049*horizon,.049+.066*horizon);
         v(eye+Vec{std::sin(a)*std::cos(e)*800,std::sin(e)*800,std::cos(a)*std::cos(e)*800});
     };
     for(int k=0;k<16;k++)for(int j=0;j<64;j++){skyVertex(j,k);skyVertex(j+1,k);skyVertex(j+1,k+1);skyVertex(j,k+1);}glEnd();
-    sceneSurface(0);glPointSize(1.2f);glBegin(GL_POINTS);for(int i=0;i<170;i++){double a=i*2.3999632297,e=.20+1.25*std::fmod(i*.6180339887,1.);double b=.22+.32*std::fmod(i*.317,1.);glColor3d(b*.75,b*.84,b);v(eye+Vec{std::sin(a)*std::cos(e)*790,std::sin(e)*790,std::cos(a)*std::cos(e)*790});}glEnd();glPopAttrib();
+    if(bayFX)courseFX::end();
+    glDisable(GL_TEXTURE_2D);sceneSurface(0);glPointSize(1.2f);glBegin(GL_POINTS);for(int i=0;i<170;i++){double a=i*2.3999632297,e=.20+1.25*std::fmod(i*.6180339887,1.);double b=.22+.32*std::fmod(i*.317,1.);glColor3d(b*.75,b*.84,b);v(eye+Vec{std::sin(a)*std::cos(e)*790,std::sin(e)*790,std::cos(a)*std::cos(e)*790});}glEnd();glPopAttrib();
 }
 void drawNightGlows(Vec eye){
     if(!nightWorldLighting)return;
@@ -3492,7 +5167,7 @@ double arcadeWidth(const std::string&s,double height){
     double advance=0;for(unsigned char ch:s)advance+=glyphs[ch<128?ch:'?'].advance;
     return advance*height/(large?largeHudCapHeight:uiCapHeight)*uiHorizontalScale;
 }
-void arcadeText(double x,double y,const std::string&s,double height,RGB face={1,1,1}){
+void arcadeText(double x,double y,const std::string&s,double height,RGB face={1,1,1},bool outline=true){
     if(!regularFontTexture&&!buildRegularFont())return;
     if(!regularFontTexture)return;
     glEnable(GL_TEXTURE_2D);glBindTexture(GL_TEXTURE_2D,useLargeHudFont(s,height)?largeHudFontTexture:regularFontTexture);glTexEnvi(GL_TEXTURE_ENV,GL_TEXTURE_ENV_MODE,GL_MODULATE);
@@ -3509,7 +5184,7 @@ void arcadeText(double x,double y,const std::string&s,double height,RGB face={1,
         }
     };
     color({.015f,.02f,.045f});glBegin(GL_QUADS);
-    for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++)if(dx||dy)draw(dx*stroke*uiHorizontalScale,dy*stroke);
+    if(outline)for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++)if(dx||dy)draw(dx*stroke*uiHorizontalScale,dy*stroke);
     glEnd();color(face);glBegin(GL_QUADS);draw(0,0);glEnd();
     glDisable(GL_TEXTURE_2D);glDisable(GL_BLEND);
 }
@@ -3796,17 +5471,41 @@ void soundtrackUI(){
   bar(head-1,centerY-8,2,16);
  }
  glEnd();glDisable(GL_BLEND);
- arcadeText(145,623,"UP / DOWN: TRACK   SPACE: PLAY / PAUSE   ESC: BACK",14,{.65f,.8f,.85f});
+ arcadeText(145,623,"TRACK   UP / DOWN         PLAY / PAUSE                 SEEK   PGUP / PGDN                BACK",14,{.65f,.8f,.85f});
+}
+void toggleLighting(int row){
+    if(row==4)environmentMapEnabled=!environmentMapEnabled;
+    if(row==5)fixedCourseShadowsEnabled=!fixedCourseShadowsEnabled;
+    saveUserSettings();
 }
 void settingsUI(){
-    panel(230,150,820,520);arcadeText(280,180,"SETUP",32,{1,.86f,.35f});
-    arcadeText(300,355,"BGM VOLUME",22,settingsFocus==1?RGB{1,.86f,.35f}:RGB{.8f,.88f,1});arcadeText(850,355,std::to_string(int(std::round(bgmVolume*100)))+"%",22,{1,.86f,.35f});
+    const RGB gold{1,.86f,.35f},text{.8f,.88f,1},muted{.44f,.57f,.71f};
+    panel(230,85,820,590);
+    arcadeText(290,119,"SETUP",32,gold);
+    auto label=[&](int id,int y,const char* title){
+        if(settingsFocus==id)arcadeText(266,y,">",19,gold);
+        arcadeText(300,y,title,19,settingsFocus==id?gold:text);
+    };
+    auto toggle=[&](int id,int y,const char* name,bool enabled){
+        label(id,y,name);
+        arcadeCenter(748,y,"OFF",18,enabled?muted:gold);
+        arcadeCenter(890,y,"ON",18,enabled?gold:muted);
+    };
+    toggle(4,206,"CAR REFLECTIONS",environmentMapEnabled);
+    toggle(5,274,"SCENERY SHADOWS",fixedCourseShadowsEnabled);
+    label(1,355,"BGM VOLUME");
+    arcadeText(850,355,std::to_string(int(std::round(bgmVolume*100)))+"%",20,gold);
     panel(320,410,610,16);color({.15f,.7f,.9f});glBegin(GL_QUADS);glVertex2d(320,410);glVertex2d(320+610*bgmVolume,410);glVertex2d(320+610*bgmVolume,426);glVertex2d(320,426);glEnd();panel(314+610*bgmVolume,400,12,36);
-    arcadeText(320,450,"0%",14,{.8f,.88f,1});arcadeText(885,450,"100%",14,{.8f,.88f,1});
-    arcadeText(300,505,"DESERT QUALITY",22,settingsFocus==2?RGB{1,.86f,.35f}:RGB{.8f,.88f,1});
+    toggle(7,453,"MOUSE DRIVE  1P",mouseDriving);
+    label(2,505,"DESERT QUALITY");
     constexpr std::array<const char*,3> labels{"LOW","MEDIUM","HIGH"};
-    for(int level=0;level<3;level++)arcadeCenter(664+120*level,507,labels[level],18,level==desertQualityIndex?RGB{1,.86f,.35f}:RGB{.8f,.88f,1});
-    panel(460,610,360,44);arcadeCenter(640,621,"BACK",20,settingsFocus==3?RGB{1,.86f,.35f}:RGB{.8f,.88f,1});
+    for(int level=0;level<3;level++)arcadeCenter(664+120*level,507,labels[level],17,level==desertQualityIndex?gold:muted);
+    label(6,553,"2P DISPLAY");
+    arcadeCenter(691,554,"SPLIT",16,dualRequested?muted:gold);
+    arcadeCenter(880,554,"DUAL FHD",16,dualRequested?gold:muted);
+    const bool available=!windowed&&GetSystemMetrics(SM_CMONITORS)>1;
+    arcadeCenter(640,584,dualRequested?(available?"P1 MAIN  /  P2 SECOND  /  1920 x 1080 EACH":"SPLIT ACTIVE  /  FULLSCREEN + 2 DISPLAYS REQUIRED"):"UP / DOWN   SELECT      LEFT / RIGHT   CHANGE",12,text);
+    panel(460,610,360,44);arcadeCenter(640,621,"BACK",20,settingsFocus==3?gold:text);
 }
 void optionsUI(){
     panel(35,75,1210,605);arcadeText(65,90,"OPTION / MODEL & CRASH VIEWER",25,{1,.86f,.35f});
@@ -3880,6 +5579,7 @@ void selectionUI(){
             }
         }
     }
+    if(!cars){panel(485,592,310,43);arcadeCenter(640,604,"<   "+std::to_string(lapChoice)+" LAPS   >",17,{1,.86f,.35f});}
     panel(130,595,150,42);arcadeCenter(205,603,"BACK",25,{.4f,.85f,1});
     panel(325,535,70,34);arcadeCenter(360,540,"<",24,{.4f,.85f,1});
     panel(885,535,70,34);arcadeCenter(920,540,">",24,{.4f,.85f,1});
@@ -3970,8 +5670,11 @@ void tachometer(double x,double y,double radius,const Car&c,bool small=false){
 // Project compact labels with the same camera and depth buffer as the cars.
 // No depth-buffer readback or per-car render targets.
 enum class SplitLayout { SideBySide, TopBottom };
-bool dualDisplayActive=false;
 bool panoramicTitle=false;
+double titleDriveRemaining=0;
+bool titleDrive(){
+    return panoramicTitle&&titleDriveRemaining>0.;
+}
 SplitLayout splitLayout=SplitLayout::SideBySide;
 struct RacePane {int x,y,width,height;};
 RacePane racePane(int player){
@@ -4008,6 +5711,7 @@ double statusTop(bool split){return 78*raceHUDScale(split)+7;}
 struct RaceMapRect {double x,y,w,h;};
 RaceMapRect raceMapRect(double width,bool split){
     const double scale=raceHUDScale(split);
+    if(familyGP.live&&sharedSideHUD(split))return {16.,163.,162.,142.};
     if(sharedSideHUD(split))return {leaderboardLeft(split),90.,190.,166.};
     const double left=leaderboardLeft(split)+.85*scale*leaderboardPanelWidth(split)+8;
     const double mapWidth=std::min((split?190.:250.)*scale,statusLeft(width,split)-left-12);
@@ -4024,7 +5728,7 @@ void rivalLabels(int player,bool split,Vec eye){
     auto&self=race.cars[player];auto road=race.track.at(self.s);
     Vec forward{std::sin(road.yaw+self.heading),0,std::cos(road.yaw+self.heading)};
     Vec here=race.track.position(self.s,self.d);
-    for(int i=0;i<16;i++)if(i!=player){
+    for(int i=0;i<race.fieldSize();i++)if(i!=player){
         const auto&c=race.cars[i];++vehiclePrepareStats.labelConsidered;
         if(earlyVehicleCulling){
             Vec cheap=race.track.position(c.s,c.d),delta=cheap-here;
@@ -4169,8 +5873,7 @@ void damageHUD(const Car&car,double width,bool split,int player){
         {wearColor.r,wearColor.g,wearColor.b});
     glPopMatrix();glPopAttrib();
 }
-void pausedDamageHUD(const Car& car,double width,bool split){
-    const double x=width*.5-228;
+void pausedDamageHUD(const Car& car,double x){
     glPushAttrib(GL_ALL_ATTRIB_BITS);
     glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     glColor4f(0,0,0,.66f);
@@ -4203,10 +5906,14 @@ void pausedDamageHUD(const Car& car,double width,bool split){
         arcadeText(x+25,504,"REAR DAMAGE REDUCES GRIP IN CORNERS",12,{1,.83f,.35f});
     if(car.damage.at(DamagePart::Engine)||car.damage.at(DamagePart::Body))
         arcadeText(x+25,526,"ENGINE OR BODY DAMAGE REDUCES TOP SPEED",12,{1,.83f,.35f});
-    arcadeCenter(width*.5,563,"P RESUME / R RESTART / ESC MENU",split?12:15,{.78f,.89f,.96f});
+    if(localPlayers==2)arcadeCenter(x+228,563,pauseDriver?"<  PLAYER 2  >":"<  PLAYER 1  >",15,{.78f,.89f,.96f});
 }
+#include "FamilyView.inc"
 void racingHUD(int player,bool split){
+    if(paused)return;
     const auto&c=race.cars[player];const auto&state=race.drivers[player];double w=raceHUDWidth(split,viewWidth,viewHeight);
+    if(!demo&&wheels.slots[player].online&&!wheels.slots[player].armed)
+        arcadeCenter(w*.5,186,"RELEASE PEDALS   F8 SETUP",split?13:18,{1,.81f,.19f});
     RGB gold{1,.88f,.035f},white{1,1,.96f},cyan{.06f,.82f,1};
     const double hudScale=raceHUDScale(split);
     auto centerText=[&](double x,double y,const std::string& text,double size,RGB ink){
@@ -4220,7 +5927,7 @@ void racingHUD(int player,bool split){
         arcadeText(30,92,"LAP TIME  "+lapClock(race.clock-c.lapStart),17,white);
         arcadeText(30,122,race.bestLap>0?"BEST  "+lapClock(race.bestLap):"BEST  --",17,white);
         drivingInstruments(player,false,camera==0&&!livePit.active&&!raceReplay.playing&&!race.driverDone(player));circuitMap(w-384,110,360,260,player);
-        if(paused)centerText(w*.5,300,"PAUSED",45,gold);
+
         return;
     }
     int rank=race.driverDone(player)?state.rank:race.position(player);double remaining=race.remaining(player);
@@ -4229,7 +5936,7 @@ void racingHUD(int player,bool split){
     arcadeText(posX,21,"POSITION",11,white);
     std::string rankText=std::to_string(rank);double rankHeight=split?35:43;
     arcadeText(posX,44,rankText,rankHeight,white);
-    arcadeText(posX+arcadeWidth(rankText,rankHeight)+8,66,"/ 16",13,{.72f,.80f,.86f});
+    arcadeText(posX+arcadeWidth(rankText,rankHeight)+8,66,familyGP.live?"/ "+std::to_string(race.players):"/ 16",13,{.72f,.80f,.86f});
     arcadeText(lapX,21,"LAP",11,{.72f,.80f,.86f});
     arcadeText(lapX,48,std::to_string(race.lap(player))+" / "+std::to_string(race.laps),split?20:25,white);
     glPopMatrix();
@@ -4239,7 +5946,15 @@ void racingHUD(int player,bool split){
     }
     if(split)arcadeText(16,18,"PLAYER "+std::to_string(player+1),9*hudScale,cyan);
     if(player==0&&livePit.active)centerText(w*.5,548,livePit.approaching()?"PIT IN":livePit.serviceTime()<LivePitStop::repairTime?"PIT SERVICE":"PIT OUT",split?14:20,white);
-    leaderboard(player,split);
+    if(familyGP.live){
+        auto& g=familyGP;
+        double best=player?state.bestLap:race.bestLap;
+        arcadeText(18,42,driverLabel(player),16,player?family::blue:family::red);
+        arcadeText(18,70,family::easy[player]?"BEGINNER":"PRO",13,white);
+        arcadeText(18,95,"LAP   "+family::stamp(c.lapStart>0&&state.finished?state.finishLapTime:race.clock-c.lapStart),14,white);
+        arcadeText(18,120,"BEST "+family::stamp(best),14,gold);
+        arcadeCenter(timeX,23,g.heats.empty()?"QUALIFYING":"TEAM BATTLE",15,cyan);
+    }else leaderboard(player,split);
     drivingInstruments(player,split,camera==0&&!livePit.active&&!raceReplay.playing&&!race.driverDone(player));
     const char* levels[]={"BEGINNER","BEGINNER","INTERMEDIATE","","ADVANCED","SPECIAL","CLUB ERA CIRCUIT"};
     const auto map=raceMapRect(w,split);
@@ -4256,7 +5971,7 @@ void racingHUD(int player,bool split){
     }else if(race.phase==Phase::Racing&&race.clock<.75)centerText(w*.5,270,"GO!",split?70:100,gold);
     if(race.driverDone(player)){
         bool goal=state.finished,cinematic=goal&&state.runoutTime>=2;centerText(w*.5,cinematic?142:260,goal?"GOAL!":"TIME UP",cinematic?(split?25:34):(split?48:72),gold);
-        centerText(w*.5,cinematic?184:split?325:350,"POSITION "+std::to_string(rank)+" / 16",cinematic?(split?16:22):(split?21:30),white);
+        centerText(w*.5,cinematic?184:split?325:350,"POSITION "+std::to_string(rank)+" / "+std::to_string(race.fieldSize()),cinematic?(split?16:22):(split?21:30),white);
         if(race.phase==Phase::Racing)centerText(w*.5,cinematic?216:390,"WAITING FOR PLAYER",split?16:22,white);
         else{
             if(split){int winner=race.matchWinner();centerText(w*.5,389,winner<0?"DRAW":"PLAYER "+std::to_string(winner+1)+" WINS",23,cyan);}
@@ -4264,15 +5979,7 @@ void racingHUD(int player,bool split){
             else if(!cinematic)centerText(w*.5,400,rank<=3?"TOP THREE!":"RACE COMPLETE",27,cyan);
         }
     }
-    if(paused){
-        if(race.damageEnabled()&&race.phase==Phase::Racing){
-            pausedDamageHUD(c,w,split);
-            return;
-        }
-        panel(w*.5-(split?235:270),245,split?470:540,210);
-        centerText(w*.5,270,"PAUSED",44,gold);
-        centerText(w*.5,400,"R RESTART / ESC MENU",split?16:20,white);
-    }
+
 }
 // Project the same body pose as the nose onto the cockpit overlay. No separate
 // oscillation or accumulating spring: clearing body motion clears this transform.
@@ -4425,14 +6132,99 @@ struct SplitHUD {
             if(race.party)cupHUD(p,true);
             else if(raceReplay.playing)arcadeText(38,42,"REPLAY",20,{1,.87f,.3f});
             else if(!courseInspectionHideHUD)racingHUD(p,true);
-            glFlush();
         }
         camera=saved;
     }
 };
+int wheelFocus=0;
+namespace titleMenu {
+int tool=-1;
+bool exiting=false;
+constexpr int tools=7;
+int footer(double x){return x>=112&&x<1168?int((x-112)*tools/1056):-1;}
+
+constexpr int top=551, span=350, half=170, high=78;
+int hit(double x,double y){
+    if(y<top||y>top+high)return -1;
+    x+=(y-top-high*.5)*.28;
+    for(int i=0;i<3;++i)if(std::abs(x-(640+(i-1)*span))<=half)return i;
+    return -1;
+}
+void draw(){
+    glPushAttrib(GL_ENABLE_BIT|GL_COLOR_BUFFER_BIT|GL_CURRENT_BIT|GL_POLYGON_BIT|GL_LIGHTING_BIT);
+    glShadeModel(GL_SMOOTH);glDisable(GL_TEXTURE_2D);glDisable(GL_CULL_FACE);
+    const RGB white{1,1,1},silver{.80f,.845f,.90f},grey{.55f,.63f,.72f},black{.037f,.049f,.073f};
+    auto band=[](double x,double y,double w,double h,RGB a,RGB b,float opacity,float end,double skew=0.){
+        glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+        glBegin(GL_QUADS);glColor4f(a.r,a.g,a.b,opacity);
+        glVertex2d(x+skew,y);glVertex2d(x+w+skew,y);
+        glColor4f(b.r,b.g,b.b,end);glVertex2d(x+w,y+h);glVertex2d(x,y+h);glEnd();
+    };
+    auto solid=[&](double x,double y,double w,double h,RGB c,double slope=0.){band(x,y,w,h,c,c,1,1,slope);};
+    auto print=[&](double x,double y,const std::string& s,double h,RGB c){arcadeText(x,y,s,h,c,false);};
+    band(0,451,1280,269,black,black,0,.96f);
+    int selected=family::menu?1:titleSettingsFocus?2:0;
+    const char* labels[]={"RACE","FAMILY GP","SETTINGS"};
+    for(int i=0;i<3;i++){
+        bool on=i==selected;
+        RGB ink=on?white:silver;
+        glPushMatrix();glTranslated(640+(i-1)*span-half-11,top,0);
+        band(0,5,340,78,black,black,.38f,.55f,22);
+        band(0,0,340,78,on?RGB{1,.135f,.105f}:RGB{.125f,.156f,.20f},
+            on?RGB{.76f,.012f,.055f}:black,on?1:.94f,on?1:.96f,22);
+        band(22,0,340,1,white,white,on?.66f:.24f,on?.66f:.24f);
+        if(on){
+            solid(0,0,5,78,white,22);
+            for(int k=0;k<4;k++)band(288+k*12,0,8,78,white,white,.03f+k*.034f,.02f+k*.03f,22);
+        }
+        // Pictograms share the same 40-unit grid.
+        glPushMatrix();glTranslated(63,39,0);
+        if(i==0){
+            solid(-22,-18,3,39,ink,6);
+            for(int r=0;r<4;r++)for(int c=0;c<5;c++)if(!((r+c)%2))
+                solid(-13+c*7-r,-18+r*7,7,7,ink,1);
+        }else if(i==1){
+            for(int k:{-1,1}){
+                solid(k==1?10:-20,-13,10,3,ink);
+                solid(k==1?17:-20,-12,3,10,ink);
+                solid(k==1?8:-16,-3,8,3,ink);
+            }
+            solid(-12,-17,24,14,ink);solid(-9,-4,18,7,ink);
+            solid(-5,3,10,3,ink);solid(-2,5,4,10,ink);solid(-12,14,24,4,ink);
+        }else{
+            for(int j=0;j<3;j++){
+                solid(-18,j*13-14,36,3,ink);
+                solid(j==1?5:-11,j*13-17,6,9,ink);
+            }
+        }
+        glPopMatrix();
+        band(96,21,1,36,ink,ink,.32f,.32f,10);
+        glTranslated(124,27,0);
+        const GLdouble italic[]={1,0,0,0,-.16,1,0,0,0,0,1,0,0,0,0,1};glMultMatrixd(italic);
+        print(0,0,labels[i],24,ink);
+        glPopMatrix();
+    }
+    band(112,659,1056,1,grey,grey,.45f,.45f);
+    const char* names[]={localPlayers==1?"1 PLAYER":"2 PLAYERS","MUSIC","WHEELS","GARAGE","PIT VIEW","PODIUM","EXIT"};
+    const char* shortcuts[]={"1/2","M","F8","O","I","V","ESC"};
+    for(int i=0;i<tools;++i){
+        double x=112+1056.*i/tools;
+        bool hot=tool==i;
+        if(hot)solid(x,659,143,3,{1,.16f,.13f});
+        solid(x+2,676,35,22,hot?white:silver);solid(x+3,677,33,20,black);
+        print(x+20-arcadeWidth(shortcuts[i],10)/2,682,shortcuts[i],10,white);
+        print(x+45,682,hot&&exiting?"QUIT?":names[i],11,hot?white:silver);
+    }
+    const char* hint=exiting?"CONFIRM EXIT     /     BACK TO CANCEL":tool<0?"DOWN   MORE     /     ENTER OR A   SELECT":"UP   MAIN MENU     /     ENTER OR A   SELECT";
+    print(640-arcadeWidth(hint,10)/2,640,hint,10,silver);
+    glPopAttrib();
+}
+}
+
+
 void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
     auto&c=race.cars[player];auto road=race.track.at(c.s);Vec pos=grounded(c).position+Vec{0,c.crashHeight,0},forward{std::sin(road.yaw+chaseCameraHeading(c)),0,std::cos(road.yaw+chaseCameraHeading(c))};
-    double aspect=split?double(pane.width)/std::max(1,pane.height):displayAspect;bool title=race.phase==Phase::Title;
+    double aspect=(split||panoramicTitle)?double(pane.width)/std::max(1,pane.height):displayAspect;bool title=race.phase==Phase::Title&&!titleDrive();
     ResultStage result=resultStage(race.phase,race.drivers[player].rank,race.drivers[player].rank<=3?podiumResultElapsed(race.drivers[player].runoutTime):race.drivers[player].runoutTime);if(raceReplay.ready&&!raceReplay.playing&&result==ResultStage::GameOver)result=race.drivers[player].rank<=3?ResultStage::Podium:ResultStage::Goal;
     bool podium=(!race.party||(cup.results&&!cup.replaying()))&&!raceReplay.playing&&!split&&result==ResultStage::Podium;
     bool finishCamera=!raceReplay.playing&&race.drivers[player].finished&&race.drivers[player].runoutTime>=2;
@@ -4453,7 +6245,25 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
     resizeFonts(raceHUDWidth(split,viewWidth,viewHeight));
     nightWorldLighting=nightCourse(race.track.kind)&&carPreview<0;const auto&sky=nightWorldLighting?NightScenery::sky:sceneSky;
     glViewport(viewX,viewY,viewWidth,viewHeight);glEnable(GL_SCISSOR_TEST);glScissor(viewX,viewY,viewWidth,viewHeight);glClearColor(sky[0],sky[1],sky[2],1);glClear(GL_COLOR_BUFFER_BIT);glDisable(GL_SCISSOR_TEST);
-    const bool regularDriving=(race.phase==Phase::Racing||race.phase==Phase::Countdown)
+    // Keep HUD and output native. Reserve fill bandwidth on the 780M for
+    // the two courses that miss vblank even before the load filter settles.
+    static const bool shared780=std::string(reinterpret_cast<const char*>(glGetString(GL_RENDERER))).find("780M")!=std::string::npos;
+    const bool heavy=shared780&&(race.track.kind==0||race.track.kind==1);
+    static bool trimUHD=false;
+    if(!split||sceneLoad<.018)trimUHD=false;
+    else if(sceneLoad>.055)trimUHD=true;
+    const bool dualTrim=dualRendering&&dualBudget.level==2&&viewWidth==1920&&viewHeight==1080;
+    const bool trim=(dualTrim||((heavy||trimUHD)&&double(viewWidth)*viewHeight>3600000.))&&split&&courseFX::resolveProgram&&!title&&!podium&&!courseInspectionCamera&&
+        (race.phase==Phase::Racing||race.phase==Phase::Countdown)&&player<2;
+    const int scale=trim?(heavy?6:7):8;
+    const int sceneW=trim&&dualTrim?1600:viewWidth*scale/8;
+    const int sceneH=trim&&dualTrim?900:viewHeight*scale/8;
+    static int lastSceneW=0;
+    if(secondsLimit>0&&player==0&&sceneW!=lastSceneW){
+        printf("SCENE %dx%d pane %dx%d\n",sceneW,sceneH,viewWidth,viewHeight);lastSceneW=sceneW;
+    }
+    if(trim)glViewport(viewX,viewY,sceneW,sceneH);
+    const bool regularDriving=(titleDrive()||race.phase==Phase::Racing||race.phase==Phase::Countdown)
         &&!finishCamera&&returning>0&&!raceReplay.playing&&carPreview<0&&landmarkPreview<0&&!courseInspectionCamera;
     auto& chaseYaw=chaseYawFilters[player];
     const bool chaseView=regularDriving&&(camera==1||camera==2);
@@ -4657,8 +6467,56 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
         target=pos+viewBlend.target;
     }
     if(race.party&&cup.rear[player]){eye=pos+forward*5+Vec{0,2,0};target=pos-forward*18;}
+    if(ridgePreview==0){eye={-155,19,330};target={-475,28,215};}
+    else if(ridgePreview==1){eye={-335,29,220};target={-460,28,248};}
+    else if(ridgePreview==2){eye={-100,12,390};target={200,22,604};}
+    else if(ridgePreview==3){eye={62,6,168};target={111,-2,234};}
+    else if(ridgePreview==4){eye={-153,5,105};target={-221,0,143};}
+    else if(ridgePreview==5){eye={-103,9,15};target={-57,7,-39};}
+    else if(ridgePreview==13){eye={-12,11,-8};target={-35,12,1};}
+    else if(ridgePreview==14){eye={-6,10,-28};target={-31,12,6};}
+    else if(ridgePreview==12){eye={-6.7,9.36,5};target={-9,8.70,9};}
+    else if(ridgePreview==16){eye={-16,3,274};target={-20,-2,292};}
+    else if(ridgePreview==17){eye={20,13,-80};target={19,8,-60};}
+    else if(ridgePreview==18){eye={15,1,-80};target={14,-3,-60};}
+    else if(ridgePreview==25){eye={-187,5,35};target={-188,1.8,27};}
+    else if(ridgePreview==26){eye={-275,6,236};target={-273,2,246};}
+    else if(ridgePreview==27){eye={-101,10,-208};target={-88,8,-219};}
+    else if(ridgePreview==28){eye={-495,29,444};target={-501,27,442};}
+    else if(ridgePreview==30){eye={170,11,191};target={146,23,212};}
+    else if(ridgePreview==31){eye={156,16,209};target={146,26,218};}
+    else if(ridgePreview==29){eye={-215,-5,-248};target={-223,-9,-242};}
+    else if(ridgePreview==21){eye={-349,5,478};target={-358,2,482};}
+    else if(ridgePreview==22){eye={14,3,455};target={16,.4,466};}
+    else if(ridgePreview==23){eye={-185,4,54};target={-179,1.6,62};}
+    else if(ridgePreview==24){eye={-179,6,221};target={-169,3,224};}
+    else if(ridgePreview==20){eye={-21,4,298};target={-22,-2,319};}
+    else if(ridgePreview==19){eye={-20,4,433};target={-21,-2,456};}
+    else if(ridgePreview==15){eye={25,13.8,-47};target={49,12.6,-26};}
+    else if(ridgePreview==9){eye={18,16,-26};target={53,20,5};}
+    else if(ridgePreview==10){eye={-464,49,488};target={-620,43,620};}
+    else if(ridgePreview==11){eye={26,12,-16};target={69,14,18};}
+    else if(ridgePreview>=6&&race.track.kind==1){
+        target={-520.3,.85,-50.38};
+        eye=target+(ridgePreview==6?Vec{5,1,15}:ridgePreview==7?Vec{-5,1,-15}:Vec{14,1,4});
+    }
+    else if(garagePreview){eye={-29,1.4,380};target={-56,1.0,392};}
+    else if(courseTex::bridgePreview>=0&&courseTex::bridgeReady&&race.track.kind==0){
+        const auto& visitor=courseTex::bridgeFeet[6*courseTex::bridgePreview];
+        target={visitor.x,visitor.y+1.,visitor.z-1.4};eye=target+Vec{10,.45,2.};
+    }else if(edgePreview>=0&&length(edgeEye-edgeTarget)>1){eye=edgeEye;target=edgeTarget;}
+    else if(treePreview>=0&&race.track.kind==1&&length(shrubEye-shrubTarget)>.01){eye=shrubEye;target=shrubTarget;}
+    else if(treePreview>=0&&size_t(treePreview)<courseTex::parkTrees.items.size()){
+        auto& t=courseTex::parkTrees.items[treePreview];
+        target={t.x,t.y+.48*t.height,t.z};eye=target+Vec{.6*t.height,-.24*t.height,1.28*t.height};
+    }else if(towerPreview){eye={-57,21,439};target={30.424,22,491.342};}
+    else if(tyrePreview>=0&&stackIndex>tyrePreview){
+        target=previewCentre-Vec{0,.25,0};eye=target+Vec{2,1.8,3.4};
+    }
     vehicleRenderEye=eye;vehicleRenderPlayer=player;
     gluLookAt(eye.x,eye.y,eye.z,target.x,target.y,target.z,0,1,0);
+    courseFX::captureCamera();
+    if(nightWorldLighting&&courseFX::program)courseFX::selectLights(eye);
     std::array<double,16> cockpitPose{};
     if(!originalCockpit.worldSpace&&camera==0&&!title&&!podium&&!finishCamera&&!livePit.active&&!raceReplay.playing)cockpitPose=cockpitBodyPose(player,split);
     const auto* environment=!nightWorldLighting&&carPreview<0?courseEnvironment(race.track.kind):nullptr;
@@ -4687,7 +6545,7 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
         double along=titlePitAlong(race.track)-20;auto road=race.track.at(along);
         double offset=titlePitOffset(race.track);Vec anchor=race.track.position(along,offset-std::copysign(16.,offset));
         glPushMatrix();glRotated(-(road.yaw-apex::pi/2)*180/apex::pi,0,1,0);glTranslated(-anchor.x,-anchor.y-.06,-anchor.z);
-        glCallList(courseList);
+        drawCourseList(courseList);
         drawPodiumPitCars();glPopMatrix();
         glClear(GL_DEPTH_BUFFER_BIT);glDisable(GL_FOG);
         drawPodium();
@@ -4695,21 +6553,35 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
         bool pitView=title&&setupPage==SetupPage::Title&&titleShot(titleElapsed,titleFirstCourse).shot>=4;
 
         if(pitView&&titlePitNeedsAlternateCourse()&&!titlePitCourseList)buildCourse(true);
-        glCallList(pitView&&titlePitNeedsAlternateCourse()?titlePitCourseList:courseList);
+        drawCourseList(pitView&&titlePitNeedsAlternateCourse()?titlePitCourseList:courseList);
         if(race.track.kind==1&&courseScenes[1].present&&!forceProceduralScene){
             if(tunnelFixtureList)glCallList(tunnelFixtureList);else buildTunnelFixtures();
         }
+        courseTex::spectators(race.track.kind,eye,target);
+        drawKazeHalls(eye);
+        courseTex::drawBridgeVisitors(eye,target);
         drawParkRides(eye);drawCoasterCars();drawCheckpointFlags(eye,target);if(pitView)drawTitlePitWorld(titleShot(titleElapsed,titleFirstCourse),titlePitPreview?pitPreviewKind:-1);
         else if(livePit.active)drawTitlePitWorld({0,0,4,0,std::min(12.,livePit.serviceTime())},race.cars[0].kind);
         drawSurfaceTrails(false);
         drawSlipSkidMarks(eye);
         if(race.party&&cup.mode!=PartyGP::Classic&&cup.assist[player]&&!cup.results)drawDrivingAssist(player);
-        if(!race.party){drawDrivingAssist(player);drawGates();drawGateLabels(player);}
+        if(!race.party){if(!familyGP.live||family::easy[player])drawDrivingAssist(player);if(!familyGP.live){drawGates();drawGateLabels(player);}}
+        // Reject rivals beyond the horizontal frustum before ground and mesh work.
+        // The vertical camera shift leaves the horizontal projection symmetric.
+        GLfloat lens[16];glGetFloatv(GL_PROJECTION_MATRIX,lens);
         const auto drawRaceCars=[&]{
             for(int i=0;i<(race.practice&&!title?1:race.fieldSize());i++){
                 if(hidePlayerCar&&i==player)continue;
                 if(race.party&&cup.timed()&&i!=player&&!cup.results&&std::abs(race.cars[i].s-race.cars[player].s)<5&&std::abs(race.cars[i].d-race.cars[player].d)<2.3)continue;
                 Vec p=race.track.position(race.cars[i].s,race.cars[i].d);
+                const Vec view=target-eye,delta=p-eye;
+                if(delta.x*view.x+delta.y*view.y+delta.z*view.z < -20.*length(view))continue;
+                if(i!=player&&!CrashSupportMesh::active(race.cars[i])&&!livePit.active){
+                    const auto& m=courseFX::view;
+                    double x=m[0]*delta.x+m[4]*delta.y+m[8]*delta.z;
+                    double depth=-(m[2]*delta.x+m[6]*delta.y+m[10]*delta.z);
+                    if(std::abs(x*lens[0])>depth+10.*(1.+std::abs(lens[0])))continue;
+                }
                 if(length(p-eye)>=(race.party&&cup.count>1?365:700)||!carNeedsDrawing(i,player))continue;
                 const bool onboard=i==player&&camera==0&&cockpitVisible&&!courseInspectionCamera&&landmarkPreview<0;
                 // View 1 shares the road and rivals' projection and depth.
@@ -4732,17 +6604,19 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
         }
         drawSurfaceTrails(true,eye,target);drawVehicleParticles(eye,target);drawNightGlows(eye);
         if(!title)drawTireSmoke(eye,target);
+        if(!title&&!courseInspectionCamera)courseFX::resolveScene(player,viewX,viewY,sceneW,sceneH,nightWorldLighting,sceneLoad,split,viewWidth,viewHeight);
+        if(trim)glViewport(viewX,viewY,viewWidth,viewHeight);
         if(race.party&&!cup.results)projectFamily(player,eye);
         if(!race.party&&!raceReplay.playing&&!title&&!finishCamera)rivalLabels(player,split,eye);
     }
     nightWorldLighting=false;
-    if(courseInspectionCamera&&courseInspectionHideHUD){glFlush();return;}
+    if(ridgePreview>=0||garagePreview||courseTex::bridgePreview>=0||edgePreview>=0||shadowPreview>=0||treePreview>=0||towerPreview||tyrePreview>=0||(courseInspectionCamera&&courseInspectionHideHUD)){return;}
     glDisable(GL_FOG);glDisable(GL_DEPTH_TEST);glMatrixMode(GL_PROJECTION);glLoadIdentity();glOrtho(0,raceHUDWidth(split,viewWidth,viewHeight),720,0,-1,1);glMatrixMode(GL_MODELVIEW);glLoadIdentity();
     if(race.party&&!podium){
         if(!cup.replaying()&&camera==0&&!finishCamera&&!cup.rear[player]){glPushMatrix();glMultMatrixd(cockpitPose.data());drawCockpit(player,split);glPopMatrix();}
-        if(!cup.replaying())cupHUD(player,split);glFlush();return;}
-    if(raceReplay.playing){arcadeText(38,42,"REPLAY",20,{1,.87f,.3f});glFlush();return;}
-    if(!title&&!podium){if(camera==0&&!finishCamera&&!livePit.active){glPushMatrix();glMultMatrixd(cockpitPose.data());drawCockpit(player,split);glPopMatrix();}if(!courseInspectionHideHUD)racingHUD(player,split);glFlush();return;}
+        if(!cup.replaying())cupHUD(player,split);return;}
+    if(raceReplay.playing){arcadeText(38,42,"REPLAY",20,{1,.87f,.3f});return;}
+    if(!title&&!podium){if(camera==0&&!finishCamera&&!livePit.active){glPushMatrix();glMultMatrixd(cockpitPose.data());drawCockpit(player,split);glPopMatrix();}if(!courseInspectionHideHUD)racingHUD(player,split);return;}
     if(podium){
         int rank=std::clamp(race.drivers[0].rank,1,3);const char* place=rank==1?"1ST":rank==2?"2ND":"3RD";
         arcadeCenter(640,26,"CONGRATULATIONS!",48,{1,.87f,.30f});
@@ -4755,6 +6629,7 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
             arcadeCenter(x,580,std::string(i==0?"1ST":i==1?"2ND":"3RD")+"  "+driverLabel(car),20,i==0?RGB{1,.87f,.3f}:RGB{.88f,.94f,1});
         }
 
+    }else if(title&&setupPage==SetupPage::Family){family::ui();
     }else if(title&&setupPage==SetupPage::Soundtrack){soundtrackUI();
     }else if(title&&setupPage==SetupPage::Settings){settingsUI();
     }else if(title&&setupPage==SetupPage::Options){optionsUI();
@@ -4764,18 +6639,105 @@ void renderView(int player,RacePane pane,bool split,SplitHUD* hud=nullptr){
         arcadeCenter(640,675,"ENTER: NEXT CAR  /  ESC: BACK",16,{.85f,.95f,1});
     }else if(title){
         // One wide 3D camera, with independent 1280x720 title artwork per display.
+        const double previousScale=uiHorizontalScale;
+        if(panoramicTitle)uiHorizontalScale=1.;
         const int panels=panoramicTitle?2:1;
         for(int panel=0;panel<panels;++panel){
         if(panoramicTitle)glViewport(viewX+panel*viewWidth/2,viewY,viewWidth/2,viewHeight);
         bool returning=titleShot(titleElapsed,titleFirstCourse).shot>=4;
         if(!titleLogoPixels.empty())drawTitleLogo(returning);else arcadeCenter(returning?210:640,returning?24:172,"APEX CIRCUIT",returning?24:67,{1,.88f,.035f});
-        float pulse=.75f+.25f*float(std::sin(runTime*4.2));
-        arcadeText(40,685,"M: SOUNDTRACK",14,{.7f,.9f,1});
-        arcadeCenter(640,titleShot(titleElapsed,titleFirstCourse).shot>=4?670:482,"PRESS START",30,titleSettingsFocus?RGB{.65f,.8f,.85f}:RGB{pulse,.88f*pulse,.04f});
+        titleMenu::draw();
         }
+        uiHorizontalScale=previousScale;
         if(panoramicTitle)glViewport(viewX,viewY,viewWidth,viewHeight);
     }
-    glFlush();
+}
+constexpr int pauseTop=210,pauseStride=74,pauseHeight=60;
+constexpr const char* pauseNames[]={"RESUME","RESTART","SETTINGS","RETURN TO TITLE"};
+constexpr int pauseCount=std::size(pauseNames);
+int pauseLeft(){return race.damageEnabled()?666:412;}
+void wheelPanel(){
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glDisable(GL_DEPTH_TEST);glDisable(GL_LIGHTING);glDisable(GL_TEXTURE_2D);glDisable(GL_FOG);
+    glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisable(GL_CULL_FACE);glDisable(GL_ALPHA_TEST);
+    glMatrixMode(GL_PROJECTION);glPushMatrix();glLoadIdentity();glOrtho(0,1280,720,0,-1,1);
+    glMatrixMode(GL_MODELVIEW);glPushMatrix();glLoadIdentity();
+    auto rect=[](float x,float y,float w,float h,RGB c){
+        color(c);glBegin(GL_QUADS);glVertex2f(x,y);glVertex2f(x+w,y);glVertex2f(x+w,y+h);glVertex2f(x,y+h);glEnd();
+    };
+    RGB cyan{.08f,.86f,1},gold{1,.83f,.12f},dim{.62f,.72f,.82f},green{.28f,.92f,.65f};
+    for(int screen=0;screen<(dualDisplayActive?2:1);screen++){
+        int span=width/(dualDisplayActive?2:1);glViewport(screen*span,0,span,height);
+        rect(62,51,1156,618,{.025f,.047f,.086f});
+        rect(62,51,1156,5,cyan);
+        arcadeText(105,90,"WHEEL SETUP",32);
+        arcadeText(895,100,localPlayers==2?"2 PLAYER RACE":"1 PLAYER RACE",19,gold);
+        for(int i=0;i<2;i++){
+            auto& s=wheels.slots[i];int x=104+548*i;
+            RGB accent=i?gold:cyan;
+            if(i==wheelFocus)rect(x-3,155,528,324,gold);
+            rect(x,158,522,318,{.063f,.098f,.155f});rect(x,158,5,318,accent);
+            arcadeText(x+22,180,i?"PLAYER 2":"PLAYER 1",20,accent);
+            arcadeText(x+416,182,s.profile.manual?"MT":"AT",17,dim);
+            arcadeText(x+22,227,s.online?s.label.substr(0,31):"NO WHEEL DETECTED",15,s.online?green:dim);
+            auto meter=[&](int y,const char* name,double v,RGB ink,bool steer=false){
+                arcadeText(x+22,y,name,14,dim);rect(x+168,y+2,246,11,{.15f,.21f,.29f});
+                if(steer){rect(x+290,y-2,2,19,dim);rect(x+288+120*v,y-2,6,19,ink);}
+                else rect(x+168,y+2,246*v,11,ink);
+                arcadeText(x+429,y,std::to_string(int(std::round(100*v))),14,ink);
+            };
+            Input in=s.online?s.profile.decode(s.raw):Input{};
+            meter(276,"STEERING",-in.steer,accent,true);meter(317,"THROTTLE",in.gas,green);meter(358,"BRAKE",in.brake,{1,.32f,.26f});
+            arcadeText(x+22,415,i?"F6 CALIBRATE    W AT / MT":"F5 CALIBRATE    Q AT / MT",14,dim);
+            if(s.online&&!s.armed)arcadeText(x+22,445,"RELEASE PEDALS TO ARM",12,gold);
+            else if(s.online)arcadeText(x+22,445,(s.previous&16)?"SHIFT UP":(s.previous&32)?"SHIFT DOWN":"READY",12,green);
+        }
+        if(wheels.editing>=0){
+            const char* prompts[]={"CENTER WHEEL AND RELEASE PEDALS","TURN RIGHT TO DESIRED FULL LOCK","CENTER WHEEL AND PRESS FULL THROTTLE","RELEASE THROTTLE AND PRESS FULL BRAKE"};
+            arcadeText(105,507,"P"+std::to_string(wheels.editing+1)+"   "+prompts[wheels.step],18,gold);
+            arcadeText(105,606,"ENTER / A    CONFIRM                         ESC / B    CANCEL",16,dim);
+        }else{
+            arcadeText(105,507,"F7 / X   SWAP              R / LB   RESCAN              Y   AT / MT",17,cyan);
+            arcadeText(105,606,race.phase==Phase::Title&&setupPage==SetupPage::Title?"1 / 2   PLAYERS           A   CALIBRATE          START / F8   SAVE AND CLOSE":"A   CALIBRATE                                START / F8   SAVE AND CLOSE",16,dim);
+        }
+        arcadeText(105,556,wheels.notice.empty()?"G923    RIGHT PADDLE UP    LEFT PADDLE DOWN":wheels.notice,15,gold);
+    }
+    glPopMatrix();glMatrixMode(GL_PROJECTION);glPopMatrix();glMatrixMode(GL_MODELVIEW);glPopAttrib();
+}
+void pauseUI(){
+    glPushAttrib(GL_ALL_ATTRIB_BITS);
+    glDisable(GL_DEPTH_TEST);glDisable(GL_LIGHTING);glDisable(GL_TEXTURE_2D);glDisable(GL_FOG);
+    glDisable(GL_SCISSOR_TEST);glDisable(GL_CULL_FACE);glDisable(GL_ALPHA_TEST);
+    glMatrixMode(GL_PROJECTION);glPushMatrix();glLoadIdentity();glOrtho(0,1280,720,0,-1,1);
+    glMatrixMode(GL_MODELVIEW);glPushMatrix();glLoadIdentity();
+    const int screens=dualDisplayActive?2:1;
+    for(int i=0;i<screens;i++){
+        int span=width/screens;
+        glViewport(i*span,0,span,height);
+        auto fill=[](int x,int y,int w,int h,RGB c,float a){
+            glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+            glColor4f(c.r,c.g,c.b,a);glRecti(x,y,x+w,y+h);glDisable(GL_BLEND);
+        };
+        fill(0,0,1280,720,{.01f,.025f,.06f},.52f);
+        if(pauseSettings){settingsUI();continue;}
+        if(race.damageEnabled())pausedDamageHUD(race.cars[pauseDriver],158);
+        const RGB gold{1,.84f,.20f},ink{.035f,.075f,.14f},ice{.8f,.91f,1};
+        const int x=pauseLeft();
+        fill(x,100,456,500,{.018f,.043f,.095f},.96f);
+        fill(x,100,456,5,gold,1);
+        arcadeText(x+32,143,"PAUSED",38,gold);
+        const char* shortcuts[]={"P","R","S","ESC"};
+        for(int k=0;k<pauseCount;k++){
+            int y=pauseTop+k*pauseStride;
+            bool selected=pauseFocus==k;
+            fill(x+30,y,396,pauseHeight,selected?gold:RGB{.08f,.15f,.26f},1);
+            arcadeText(x+50,y+19,pauseNames[k],20,selected?ink:ice);
+            arcadeCenter(x+387,y+22,shortcuts[k],15,selected?ink:ice);
+        }
+        arcadeText(x+32,519,"UP / DOWN   SELECT",14,ice);
+        arcadeText(x+32,555,"ENTER   OK      ESC   TITLE",14,ice);
+    }
+    glPopMatrix();glMatrixMode(GL_PROJECTION);glPopMatrix();glMatrixMode(GL_MODELVIEW);glPopAttrib();
 }
 void render(){
     rideFrame.invalidate();
@@ -4810,7 +6772,7 @@ void render(){
             int x=(p%2)*w,y=p<(cup.count>2?2:1)?h:0;
             if(cup.count<3)x=0;
             if(cup.count==1)y=0;
-            if(cup.count==2&&cup.mode!=PartyGP::Classic){w=width/2;h=height;x=p*w;y=0;}
+            if(cup.count==2&&(dualDisplayActive||cup.mode!=PartyGP::Classic)){w=width/2;h=height;x=p*w;y=0;}
             RacePane pane{x,y,x?width-x:w,y?height-y:h};
             if(p==3&&cup.count==3){
                 cupBoard(pane);
@@ -4820,6 +6782,22 @@ void render(){
             renderView(p,pane,cup.count>1,&hud);v={cameraReady,cameraEye,cameraTarget};
         }
         hud.draw();camera=saved;cameraReady=false;return;
+    }
+    if(titleDrive()){
+        // The attract simulation continues driving both cars. Keep user camera choices.
+        int saved=camera;
+        for(int i=0;i<2;++i){
+            camera=1;
+            cameraReady=false;
+            renderView(i,racePane(i),true,&hud);
+        }
+        hud.draw();
+        for(int i=0;i<2;++i){
+            glViewport(i*width/2,0,width/2,height);
+            arcadeText(30,668,"DEMO   /   PRESS START",17,{1,.86f,.24f});
+        }
+        camera=saved;cameraReady=false;
+        return;
     }
     if(localPlayers!=2||race.phase==Phase::Title||carPreview>=0||podiumDemo){renderView(0,{0,0,width,height},false);return;}
     renderView(0,racePane(0),true,&hud);
@@ -4833,7 +6811,7 @@ void render(){
 bool capture(const std::wstring&path){
     if(path.empty())return true;
     int stride=(width*3+3)&~3;std::vector<unsigned char> pixels(size_t(stride)*height);
-    glReadBuffer(GL_BACK);glPixelStorei(GL_PACK_ALIGNMENT,4);glReadPixels(0,0,width,height,GL_BGR_EXT,GL_UNSIGNED_BYTE,pixels.data());
+    glReadBuffer(dualRendering?GL_COLOR_ATTACHMENT0:GL_BACK);glPixelStorei(GL_PACK_ALIGNMENT,4);glReadPixels(0,0,width,height,GL_BGR_EXT,GL_UNSIGNED_BYTE,pixels.data());
     HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(f==INVALID_HANDLE_VALUE)return false;
     BITMAPFILEHEADER file{};file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(BITMAPINFOHEADER);file.bfSize=file.bfOffBits+DWORD(pixels.size());
     BITMAPINFOHEADER info{};info.biSize=sizeof(info);info.biWidth=width;info.biHeight=height;info.biPlanes=1;info.biBitCount=24;info.biSizeImage=DWORD(pixels.size());DWORD wrote;
@@ -4860,18 +6838,26 @@ struct WheelContact {
 std::array<WheelContact,2> wheelContact{};
 void clearRaceEffects(){wheelContact={};chaseYawFilters={};cockpitYawFilters={};drivingViewBlends={};countdownAudio.clear();startGridAudio.clear();musicCreditedChecks=0;musicLap=1;raceTiming.clear();audioVoices={};originalEngineAudio.clearVoices();originalTireAudio.clearVoices();originalSpinAudio.clearVoices();originalImpactAudio.clear();originalGearAudio.clearVoices();originalGravelAudio.clearVoices();originalGrassAudio.clearVoices();originalCurbAudio.clearVoices();raceVoiceAudio.clear();pitServiceAudio.clear();podiumAudio.clear();originalScrapeAudio.clear();originalPassbyAudio.clear();prestartEngineAudio.clear();trafficAudioState={};audioFilteredNoise=0;audioSkidPhase=0;audioNoise=1;mapRotations={};for(auto&warning:reverseWarnings)warning.clear();vehicleParticles.clear();tireSmoke.clear();desertDust.clear();exhaustSmoke.clear();slipSkidMarks.clear();wheelSpinPresentation.clear();impactSynth.clear();chassisScrapeSynth.clear();coasterCrowdAudio.clear();chassisScrapeContacts={};vrGroundFX.clear();cameraJolt={};for(auto&feedback:collisionFeedback)feedback.clear();interpolationReady=false;}
 void startSelectedRace(){
-    livePit.reset();
+    mouseInput={};livePit.reset();
     race.practice=false;
     if(practiceSelected)lapChoice=3;
     if(courseChoice==3)courseChoice=0;courseChoice=Track::resolveCourse(courseChoice);
     if(race.track.kind!=courseChoice){race.track=Track(courseChoice);if(context)buildCourse();}
-    std::copy(carChoices.begin(),carChoices.end(),race.carChoices.begin());race.reset(lapChoice,localPlayers,localPlayers!=2);race.manual=normalManual;finishAt=-1;paused=false;
+    std::copy(carChoices.begin(),carChoices.end(),race.carChoices.begin());race.reset(lapChoice,localPlayers,localPlayers!=2);race.manual=normalManual;
+    if(familyGP.live){
+        std::memset(familyGP.laps,0,sizeof(familyGP.laps));
+        race.humanField=true;race.nonContact=familyGP.heats.empty();race.checkpointTimeLimit=false;
+        for(int i=0;i<localPlayers;i++){
+            race.cars[i].s=0;race.cars[i].d=localPlayers==1?0:i?2.2:-2.2;
+        }
+    }finishAt=-1;paused=false;
     // A new car on the same course must not inherit the preceding car's advice.
     buildDrivingAssists();
     clearRaceEffects();raceReplay.arm();cameraReady=secondCameraReady=false;
 }
+#include "FamilyControl.inc"
 void confirmSetup(){
-    if(setupPage==SetupPage::Settings){if(settingsFocus==3){setupPage=SetupPage::Title;titleSettingsFocus=false;saveUserSettings();}return;}
+    if(setupPage==SetupPage::Settings){if(settingsFocus==6)chooseDual(!dualRequested);else if(settingsFocus>=4)toggleLighting(settingsFocus);else if(settingsFocus==3){setupPage=SetupPage::Title;titleSettingsFocus=false;saveUserSettings();}return;}
     if(setupPage==SetupPage::Options){modelViewer.replay();return;}
     if(setupPage==SetupPage::Title){if(titleSettingsFocus){setupPage=SetupPage::Settings;settingsFocus=1;return;}practiceSelected=false;race.practice=false;if(courseChoice==3)courseChoice=0;courseChoice=Track::resolveCourse(courseChoice);setupPage=SetupPage::Car;choosingPlayer=0;}
     else if(setupPage==SetupPage::Car){if(choosingPlayer+1<localPlayers)choosingPlayer++;else setupPage=SetupPage::Course;}
@@ -4889,11 +6875,11 @@ struct InstantReplayReturn {
         active=false;race.cars=cars;livePit=pit;parkRideTime=ride;engineThrottle=throttle;
         race.impactCount=impacts;previousCars=cars;interpolationReady=false;
         raceReplay.playing=false;raceReplay.playhead=0;raceReplay.cursor=0;raceReplay.viewOffset=0;
-        paused=true;cameraReady=secondCameraReady=false;
+        openPause();cameraReady=secondCameraReady=false;
         return true;
     }
 } instantReplayReturn;
-void returnReplayTitle(){if(instantReplayReturn.restore())return;raceReplay.reset();livePit.reset();race.phase=Phase::Title;setupPage=SetupPage::Title;paused=false;finishAt=-1;titleActive=false;clearRaceEffects();cameraReady=secondCameraReady=false;}
+void returnReplayTitle(){if(familyGP.live){family::leave();family::exitMenu();return;}if(instantReplayReturn.restore())return;raceReplay.reset();livePit.reset();race.phase=Phase::Title;setupPage=SetupPage::Title;paused=false;finishAt=-1;titleActive=false;clearRaceEffects();cameraReady=secondCameraReady=false;}
 void previewPodium(int rank=1,int carStep=0){
  if(!podiumDemo){podiumSavedRace=race;podiumDemo=true;podiumDemoCar=std::clamp(carChoices[0],0,7);}
  podiumDemoCar=(podiumDemoCar+carStep+8)%8;
@@ -4906,9 +6892,69 @@ void previewPodium(int rank=1,int carStep=0){
 }
 void closePodiumPreview(){if(!podiumDemo)return;race=podiumSavedRace;podiumDemo=false;cameraReady=false;titleActive=false;}
 void closePitPreview(){if(!titlePitPreview)return;int current=race.track.kind;race=pitPreviewSavedRace;titleElapsed=pitPreviewSavedElapsed;titlePitPreview=false;titleActive=false;cameraReady=false;if(context&&current!=race.track.kind)buildCourse();}
+void closeSettings(){
+    if(paused)pauseSettings=false;
+    else{setupPage=SetupPage::Title;titleSettingsFocus=false;}
+    settingsBgmDragging=false;saveUserSettings();
+}
+void settingsKey(int key){
+    if(key==VK_ESCAPE||(key==VK_RETURN&&settingsFocus==3))closeSettings();
+    else if(key==VK_UP||key==VK_DOWN){
+        constexpr int order[]={4,5,1,7,2,6,3};
+        for(int i=0;i<7;i++)if(settingsFocus==order[i]){
+            settingsFocus=order[(i+(key==VK_UP?6:1))%7];break;
+        }
+    }else if(settingsFocus==7&&(key==VK_LEFT||key==VK_RIGHT||key==VK_RETURN)){
+        mouseDriving=key==VK_RETURN?!mouseDriving:key==VK_RIGHT;mouseInput={};
+    }else if(settingsFocus==6&&(key==VK_LEFT||key==VK_RIGHT||key==VK_RETURN))
+        chooseDual(key==VK_RETURN?!dualRequested:key==VK_RIGHT);
+    else if(key==VK_LEFT||key==VK_RIGHT){
+        if(settingsFocus>=4){bool enabled=settingsFocus==4?environmentMapEnabled:fixedCourseShadowsEnabled;if(enabled!=(key==VK_RIGHT))toggleLighting(settingsFocus);}
+        if(settingsFocus==1){changeBgmVolume(bgmVolume+(key==VK_LEFT?-.05:.05));saveUserSettings();}
+        if(settingsFocus==2){desertQualityIndex=std::clamp(desertQualityIndex+(key==VK_LEFT?-1:1),0,2);saveUserSettings();}
+    }
+    else if(key==VK_RETURN&&settingsFocus>=4)toggleLighting(settingsFocus);
+}
 void action(int key){
+    if(race.phase==Phase::Title&&setupPage==SetupPage::Family){family::key(key);return;}
+    if(race.phase==Phase::Title&&setupPage==SetupPage::Title&&!titlePitPreview){
+        using namespace titleMenu;
+        if(key==VK_ESCAPE){
+            if(tool>=0){tool=-1;exiting=false;}else{tool=6;exiting=true;}
+            return;
+        }
+        if(key==VK_TAB||key==VK_DOWN||key==VK_UP){
+            tool=tool>=0?-1:0;exiting=false;return;
+        }
+        if(tool>=0){
+            if(key==VK_LEFT||key==VK_RIGHT){tool=(tool+tools+(key==VK_LEFT?-1:1))%tools;exiting=false;return;}
+            if(key==VK_RETURN){
+                if(tool==6){if(exiting)running=false;else exiting=true;return;}
+                if(tool==0){localPlayers=3-localPlayers;return;}
+                int id=tool;tool=-1;
+                if(id==2){SendMessageW(window,WM_KEYDOWN,VK_F8,0);return;}
+                key=id==1?'M':id==3?'O':id==4?'I':'V';
+            }else if(key=='1'||key=='2'||key=='O'||key=='M'||key=='I'||key=='V'||key=='S'||key=='F'){tool=-1;exiting=false;}
+        }
+        if(key=='F'||(key==VK_RETURN&&family::menu)){family::open();return;}
+        if(key=='1'||key=='2'||key=='S'||key=='M'||key=='O')family::menu=false;
+    }
+    if(paused&&race.phase==Phase::Racing){
+        if(pauseSettings){settingsKey(key);return;}
+        if(key==VK_UP||key==VK_DOWN)pauseFocus=(pauseFocus+(key==VK_UP?pauseCount-1:1))%pauseCount;
+        else if((key==VK_LEFT||key==VK_RIGHT)&&localPlayers==2)pauseDriver^=1;
+        else if(key==VK_ESCAPE||(key==VK_RETURN&&pauseFocus==3))returnReplayTitle();
+        else if(key=='P'||key==VK_PAUSE||(key==VK_RETURN&&pauseFocus==0))paused=false;
+        else if(key=='R'||(key==VK_RETURN&&pauseFocus==1))startSelectedRace();
+        else if(key=='S'||(key==VK_RETURN&&pauseFocus==2)){pauseFocus=2;pauseSettings=true;settingsFocus=4;}
+        return;
+    }
     if(race.phase==Phase::Title&&setupPage==SetupPage::Soundtrack){
       if(key==VK_ESCAPE){backgroundMusic.closeSoundtrack();setupPage=SetupPage::Title;titleActive=false;}
+      else if(key==VK_PRIOR||key==VK_NEXT){
+        double n=backgroundMusic.soundtrackTrack(backgroundMusic.soundtrackIndex).frames();
+        if(n>0)backgroundMusic.seekSoundtrack(clamp((backgroundMusic.soundtrackCursor+(key==VK_NEXT?220500.:-220500.))/n,0,1));
+      }
       else if(key==VK_RETURN||key==' ')backgroundMusic.soundtrackPaused=!backgroundMusic.soundtrackPaused;
       else if(key==VK_UP||key==VK_DOWN||key==VK_LEFT||key==VK_RIGHT){
         const bool wasPaused=backgroundMusic.soundtrackPaused;
@@ -4937,17 +6983,12 @@ void action(int key){
         titlePitPreview=false;titleActive=false;titleElapsed=0;return;
     }
     if(race.phase==Phase::Title){
+        if(setupPage==SetupPage::Title&&(key=='1'||key=='2')){
+            localPlayers=key-'0';titleSettingsFocus=false;confirmSetup();return;
+        }
         if(key=='P'&&setupPage==SetupPage::Title)return; // Practice mode removed by user.
         if(key=='S'&&(setupPage==SetupPage::Title||setupPage==SetupPage::Options)){setupPage=SetupPage::Settings;settingsFocus=1;modelViewer.dragging=false;return;}
-        if(setupPage==SetupPage::Settings){
-            if(key==VK_ESCAPE){setupPage=SetupPage::Title;titleSettingsFocus=false;settingsBgmDragging=false;saveUserSettings();}
-            else if(key==VK_UP||key==VK_DOWN)settingsFocus=1+(settingsFocus-1+(key==VK_UP?2:1))%3;
-            else if(key==VK_LEFT||key==VK_RIGHT){
-                if(settingsFocus==1){changeBgmVolume(bgmVolume+(key==VK_LEFT?-.05:.05));saveUserSettings();}
-                if(settingsFocus==2){desertQualityIndex=std::clamp(desertQualityIndex+(key==VK_LEFT?-1:1),0,2);saveUserSettings();}
-            }
-            else if(key==VK_RETURN)confirmSetup();return;
-        }
+        if(setupPage==SetupPage::Settings){settingsKey(key);return;}
         if(setupPage==SetupPage::Options){
             if(key==VK_ESCAPE){setupPage=SetupPage::Title;modelViewer.dragging=false;}
             else if(key==VK_RETURN)modelViewer.replay();
@@ -4961,7 +7002,10 @@ void action(int key){
             else if(key=='A'||key=='D'){modelViewer.kind=(modelViewer.kind+(key=='A'?7:1))%8;}
             return;
         }
-        if(setupPage==SetupPage::Title&&(key==VK_UP||key==VK_DOWN||key==VK_LEFT||key==VK_RIGHT)){titlePracticeFocus=false;titleSettingsFocus=!titleSettingsFocus;return;}
+        if(setupPage==SetupPage::Title&&(key==VK_UP||key==VK_DOWN||key==VK_LEFT||key==VK_RIGHT)){titlePracticeFocus=false;
+            int at=family::menu?1:titleSettingsFocus?2:0;
+            at=(at+((key==VK_LEFT||key==VK_UP)?2:1))%3;
+            family::menu=at==1;titleSettingsFocus=at==2;return;}
         if(setupPage==SetupPage::Title&&key=='O'){setupPage=SetupPage::Options;return;}
         if(key==VK_ESCAPE){
             if(setupPage==SetupPage::Course){setupPage=SetupPage::Car;choosingPlayer=localPlayers-1;}
@@ -4975,11 +7019,15 @@ void action(int key){
         else if(key=='C'||key==VK_TAB)cycleCamera();
         return;
     }
+    if(race.phase==Phase::Racing&&(key=='Q'||key=='E'||key==VK_PRIOR||key==VK_NEXT)){
+        int i=(key=='Q'||key=='E')?0:localPlayers-1;
+        race.shift(i,(key=='E'||key==VK_PRIOR)?1:-1);return;
+    }
     if(key==VK_ESCAPE){returnReplayTitle();}
     else if(key=='C'||key==VK_TAB)cycleCamera();
     else if(localPlayers==2&&(key==VK_RSHIFT||key==VK_NUMPAD0))cycleCamera(1);
     else if(race.phase!=Phase::Title&&key>='0'&&key<='3')selectCamera(key=='0'?clearCockpitCamera:key-'1');
-    else if(key=='P'&&race.phase==Phase::Racing)paused=!paused;
+    else if((key=='P'||key==VK_PAUSE)&&race.phase==Phase::Racing)openPause();
     else if(key=='R'&&race.phase!=Phase::Title)startSelectedRace();
     else if(key==VK_RETURN){
         if(localPlayers==1&&race.phase==Phase::Finished&&resultStage(race.phase,race.drivers[0].rank,race.drivers[0].rank<=3?podiumResultElapsed(race.drivers[0].runoutTime):race.drivers[0].runoutTime)!=ResultStage::GameOver){race.drivers[0].runoutTime=8+podiumDuration();return;}
@@ -4987,22 +7035,41 @@ void action(int key){
     }
     else if(race.phase==Phase::Title&&(key==VK_LEFT||key==VK_RIGHT||key=='3'||key=='5'))lapChoice=key=='3'?3:key=='5'?5:8-lapChoice;
 }
+void settingsClick(double x,double y){
+    if(x>=260&&x<=980&&y>=447&&y<488){settingsFocus=7;settingsKey(x<650?VK_RETURN:x>=820?VK_RIGHT:VK_LEFT);return;}
+    if(x>=260&&x<=980&&y>=185&&y<=320){
+        settingsFocus=y<250?4:5;
+        bool enabled=settingsFocus==4?environmentMapEnabled:fixedCourseShadowsEnabled;
+        if(x<674||enabled!=(x>=820))toggleLighting(settingsFocus);
+    }else if(x>=300&&x<=980&&y>=355&&y<=470){settingsFocus=1;changeBgmVolume((x-320)/610);saveUserSettings();}
+    else if(x>=604&&x<964&&y>=492&&y<=544){settingsFocus=2;desertQualityIndex=int((x-604)/120);saveUserSettings();}
+    else if(x>=260&&x<=980&&y>=545&&y<584){settingsFocus=6;chooseDual(x<600?!dualRequested:x>=785);}
+    else if(x>=460&&x<=820&&y>=610&&y<=654)closeSettings();
+}
+int pauseSpan(){return std::max(1,width/(dualDisplayActive?2:1));}
 void clickAt(int pixelX,int pixelY){
+    if(podiumDemo||titlePitPreview||raceReplay.playing||race.phase==Phase::Finished||race.phase==Phase::GameOver){action(VK_RETURN);return;}
+    if(paused&&race.phase==Phase::Racing){
+        int span=pauseSpan();
+        double x=(pixelX%span)*1280./span,y=pixelY*720./std::max(1,height);
+        if(pauseSettings){settingsClick(x,y);return;}
+        if(x>=pauseLeft()+30&&x<pauseLeft()+426&&y>=pauseTop&&y<pauseTop+pauseCount*pauseStride&&int(y-pauseTop)%pauseStride<pauseHeight){
+            pauseFocus=int(y-pauseTop)/pauseStride;action(VK_RETURN);
+        }else if(localPlayers==2&&x>=158&&x<=614&&y>=540&&y<600)pauseDriver^=1;
+        return;
+    }
     if(race.phase==Phase::Title){
         double x=(pixelX-viewX)*1280.0/std::max(1,viewWidth);
         double y=(pixelY-(height-viewY-viewHeight))*720.0/std::max(1,viewHeight);
         if(setupPage==SetupPage::Soundtrack){
+            if(y>=610&&y<660){action(x<340?(x<240?VK_UP:VK_DOWN):x<620?VK_RETURN:x<950?(x<790?VK_PRIOR:VK_NEXT):VK_ESCAPE);return;}
             if(x>=soundtrackBarX-8&&x<=soundtrackBarX+soundtrackBarWidth+8&&
                y>=soundtrackBarY-18&&y<=soundtrackBarY+soundtrackBarHeight+18)
                 backgroundMusic.seekSoundtrack((x-soundtrackBarX)/soundtrackBarWidth);
             else if(x>=137&&x<1130&&y>=170&&y<539){int col=x>=645?1:0,row=int((y-170)/41);auto items=backgroundMusic.soundtrackItems();int slot=col*9+row;if(slot<int(items.size()))backgroundMusic.chooseSoundtrack(items[slot]);}
             return;
         }
-        if(setupPage==SetupPage::Settings){
-            if(x>=300&&x<=980&&y>=355&&y<=470){settingsFocus=1;changeBgmVolume((x-320)/610);saveUserSettings();}
-            else if(x>=604&&x<964&&y>=492&&y<=544){settingsFocus=2;desertQualityIndex=int((x-604)/120);saveUserSettings();}
-            else if(x>=460&&x<=820&&y>=610&&y<=654){setupPage=SetupPage::Title;titleSettingsFocus=false;saveUserSettings();}return;
-        }
+        if(setupPage==SetupPage::Settings){settingsClick(x,y);return;}
         if(setupPage==SetupPage::Options){
             if(y>=133&&y<=171&&x>=65&&x<1225){modelViewer.kind=std::min(7,int((x-65)/145));return;}
             if(x>=945&&x<=1210){
@@ -5016,8 +7083,28 @@ void clickAt(int pixelX,int pixelY){
             }
             return;
         }
+        if(setupPage==SetupPage::Course&&x>=485&&x<=795&&y>=592&&y<=635){action(VK_UP);return;}
         if((setupPage==SetupPage::Car||setupPage==SetupPage::Course)&&x>=130&&x<=280&&y>=595&&y<=637){action(VK_ESCAPE);return;}
-        if(setupPage==SetupPage::Title){titlePracticeFocus=false;titleSettingsFocus=false;action(VK_RETURN);}
+        if(setupPage==SetupPage::Family){
+            for(auto box:family::boxes)if(x>=box.x&&x<box.x+box.w&&y>=box.y&&y<box.y+box.h){
+                familyGP.focus=box.id;action(VK_RETURN);break;
+            }
+            return;
+        }
+        if(setupPage==SetupPage::Title){
+            if(dualDisplayActive){
+                x=(pixelX%pauseSpan())*1280./pauseSpan();y=pixelY*720./std::max(1,height);
+            }
+            int item=titleMenu::hit(x,y);
+            if(item<0&&y>659){
+                int t=titleMenu::footer(x);
+                if(t>=0){titleMenu::tool=t;action(VK_RETURN);}
+                return;
+            }
+            titleMenu::tool=-1;titleMenu::exiting=false;
+            if(item<0&&y>=titleMenu::top&&y<=titleMenu::top+titleMenu::high)return;
+            titlePracticeFocus=false;family::menu=item==1;titleSettingsFocus=item==2;action(VK_RETURN);
+        }
         else if((setupPage==SetupPage::Car||setupPage==SetupPage::Course)&&y>=235&&y<570&&x>=150&&x<=1130){
             if(x<430)action(VK_LEFT);else if(x>850)action(VK_RIGHT);else if(y<545)action(VK_RETURN);
         }
@@ -5037,57 +7124,360 @@ void clickAt(int pixelX,int pixelY){
     }
 }
 bool viewerPointerDown(int x,int y){
+    if(paused&&pauseSettings){
+        double ux=(x%pauseSpan())*1280./pauseSpan(),uy=y*720./std::max(1,height);
+        if(ux>=300&&ux<=980&&uy>=390&&uy<=445){
+            settingsFocus=1;settingsBgmDragging=true;changeBgmVolume((ux-320)/610);return true;
+        }
+    }
     if(race.phase!=Phase::Title)return false;
     double ux=(x-viewX)*1280./std::max(1,viewWidth),uy=(y-(height-viewY-viewHeight))*720./std::max(1,viewHeight);
     if(setupPage==SetupPage::Settings&&ux>=300&&ux<=980&&uy>=390&&uy<=445){settingsFocus=1;settingsBgmDragging=true;changeBgmVolume((ux-320)/610);return true;}
     if(setupPage!=SetupPage::Options||ux<65||ux>915||uy<187||uy>597)return false;
     modelViewer.dragging=true;modelViewer.pointerX=x;modelViewer.pointerY=y;return true;
 }
-void viewerPointerMove(int x,int y){if(settingsBgmDragging){changeBgmVolume(((x-viewX)*1280./std::max(1,viewWidth)-320)/610);return;}if(!modelViewer.dragging)return;modelViewer.orbit((x-modelViewer.pointerX)*1280./std::max(1,viewWidth),(y-modelViewer.pointerY)*720./std::max(1,viewHeight));modelViewer.pointerX=x;modelViewer.pointerY=y;}
-void viewerScroll(double steps){if(race.phase==Phase::Title&&setupPage==SetupPage::Settings&&settingsFocus==1){changeBgmVolume(bgmVolume+steps*.05);saveUserSettings();return;}if(race.phase==Phase::Title&&setupPage==SetupPage::Options)modelViewer.zoom(steps);}
-bool dualRequested=false,displayChanged=true;
+void viewerPointerMove(int x,int y){if(settingsBgmDragging){double ux=paused?(x%pauseSpan())*1280./pauseSpan():(x-viewX)*1280./std::max(1,viewWidth);changeBgmVolume((ux-320)/610);return;}if(!modelViewer.dragging)return;modelViewer.orbit((x-modelViewer.pointerX)*1280./std::max(1,viewWidth),(y-modelViewer.pointerY)*720./std::max(1,viewHeight));modelViewer.pointerX=x;modelViewer.pointerY=y;}
+void viewerScroll(double steps){if(((paused&&pauseSettings)||(race.phase==Phase::Title&&setupPage==SetupPage::Settings))&&settingsFocus==1){changeBgmVolume(bgmVolume+steps*.05);saveUserSettings();return;}if(race.phase==Phase::Title&&setupPage==SetupPage::Options)modelViewer.zoom(steps);}
+// Keep both drivers on one frame clock. Render the HUD and scene together
+// at 1920x1080 per seat, then scale independently into each physical panel.
+struct DualFHD {
+    GLuint target=0,colour=0,depth=0;
+    PFNGLBINDFRAMEBUFFERPROC bind=nullptr;
+    PFNGLBLITFRAMEBUFFERPROC blit=nullptr;
+    RECT panel[2]{};
+    int physicalW=0,physicalH=0;
+    static BOOL CALLBACK findSecond(HMONITOR monitor,HDC,LPRECT,LPARAM data){
+        MONITORINFO info{};info.cbSize=sizeof(info);
+        if(GetMonitorInfoW(monitor,&info)&&!(info.dwFlags&MONITORINFOF_PRIMARY)){
+            *reinterpret_cast<RECT*>(data)=info.rcMonitor;return FALSE;
+        }
+        return TRUE;
+    }
+    void release(){
+        auto del=reinterpret_cast<PFNGLDELETEFRAMEBUFFERSPROC>(wglGetProcAddress("glDeleteFramebuffers"));
+        if(target&&del)del(1,&target);
+        glDeleteTextures(1,&colour);glDeleteTextures(1,&depth);
+        target=colour=depth=0;
+    }
+    bool prepare(){
+        if(target)return true;
+        bind=reinterpret_cast<PFNGLBINDFRAMEBUFFERPROC>(wglGetProcAddress("glBindFramebuffer"));
+        blit=reinterpret_cast<PFNGLBLITFRAMEBUFFERPROC>(wglGetProcAddress("glBlitFramebuffer"));
+        auto gen=reinterpret_cast<PFNGLGENFRAMEBUFFERSPROC>(wglGetProcAddress("glGenFramebuffers"));
+        auto attach=reinterpret_cast<PFNGLFRAMEBUFFERTEXTURE2DPROC>(wglGetProcAddress("glFramebufferTexture2D"));
+        auto status=reinterpret_cast<PFNGLCHECKFRAMEBUFFERSTATUSPROC>(wglGetProcAddress("glCheckFramebufferStatus"));
+        if(!bind||!blit||!gen||!attach||!status)return false;
+        gen(1,&target);bind(GL_FRAMEBUFFER,target);
+        for(int i=0;i<2;i++){
+            GLuint& tex=i?depth:colour;
+            glGenTextures(1,&tex);glBindTexture(GL_TEXTURE_2D,tex);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D,0,i?GL_DEPTH24_STENCIL8:GL_RGBA8,3840,1080,0,
+                         i?GL_DEPTH_STENCIL:GL_RGBA,i?GL_UNSIGNED_INT_24_8:GL_UNSIGNED_BYTE,nullptr);
+            attach(GL_FRAMEBUFFER,i?GL_DEPTH_STENCIL_ATTACHMENT:GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,tex,0);
+        }
+        bool ok=status(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE;
+        bind(GL_FRAMEBUFFER,0);glBindTexture(GL_TEXTURE_2D,0);
+        if(!ok)release();
+        return ok;
+    }
+    bool letterbox=false;
+    void begin(){
+        dualRendering=true;physicalW=width;physicalH=height;width=3840;height=1080;
+        bind(GL_FRAMEBUFFER,target);
+    }
+    void finish(){
+        dualRendering=false;width=physicalW;height=physicalH;
+        bind(GL_DRAW_FRAMEBUFFER,0);
+        glPushAttrib(GL_COLOR_BUFFER_BIT|GL_SCISSOR_BIT);
+        glDisable(GL_SCISSOR_TEST);glColorMask(1,1,1,1);
+        // Blits cover both visible monitors. The unused desktop gap is off-screen.
+        if(letterbox){glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);}
+        for(int i=0;i<2;i++){
+            // Panorama follows physical left-to-right order. Race seats follow primary/secondary.
+            const auto& r=panel[panoramicTitle&&!titleDrive()&&panel[1].left<panel[0].left?1-i:i];
+            blit(1920*i,0,1920*(i+1),1080,r.left,height-r.bottom,r.right,height-r.top,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+        }
+        glPopAttrib();bind(GL_FRAMEBUFFER,0);
+    }
+    bool pointer(LPARAM& lp){
+        POINT p{short(LOWORD(lp)),short(HIWORD(lp))};
+        for(int i=0;i<2;i++){
+            auto r=panel[i];
+            if(!PtInRect(&r,p))continue;
+            int x=(p.x-r.left)*pauseSpan()/(r.right-r.left);
+            int y=(p.y-r.top)*height/(r.bottom-r.top);
+            lp=MAKELPARAM(x+i*pauseSpan(),y);return true;
+        }
+        return false;
+    }
+} dualFHD;
 void updateWindowsDisplays(){
-    const bool want=dualRequested&&!windowed&&(race.phase==Phase::Title||
-        (localPlayers==2&&splitLayout==SplitLayout::SideBySide&&carPreview<0&&!podiumDemo));
+    const bool pairRace=race.party?cup.count==2&&!cup.replaying()&&!(cup.results&&cup.round==3):localPlayers==2;
+    const bool title=race.phase==Phase::Title&&setupPage==SetupPage::Title&&!titlePitPreview;
+    const bool want=dualRequested&&!windowed&&carPreview<0&&!podiumDemo&&
+                    (title||(race.phase!=Phase::Title&&pairRace));
     static bool last=false;
     if(!displayChanged&&want==last)return;
     last=want;displayChanged=false;
-    RECT base{0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)},area=base;
-    if(want)for(LONG x:{base.right,LONG(-1)}){
-        MONITORINFO info{};info.cbSize=sizeof(info);
-        auto screen=MonitorFromPoint(POINT{x,0},MONITOR_DEFAULTTONULL);
-        if(!screen||!GetMonitorInfo(screen,&info))continue;
-        const auto& b=info.rcMonitor;
-        if(b.top!=0||b.bottom!=base.bottom||b.right-b.left!=base.right)continue;
-        if(b.left!=base.right&&b.right!=0)continue;
-        UnionRect(&area,&base,&b);break;
+    RECT base{0,0,GetSystemMetrics(SM_CXSCREEN),GetSystemMetrics(SM_CYSCREEN)},other{},area=base;
+    if(want)EnumDisplayMonitors(nullptr,nullptr,DualFHD::findSecond,reinterpret_cast<LPARAM>(&other));
+    bool paired=want&&!IsRectEmpty(&other)&&dualFHD.prepare();
+    if(paired){
+        UnionRect(&area,&base,&other);
+        dualFHD.letterbox=false;
+        for(int i=0;i<2;i++){
+            RECT r=i?other:base;
+            OffsetRect(&r,-area.left,-area.top);
+            int w=r.right-r.left,h=r.bottom-r.top;
+            int fitW=std::min(w,h*16/9),fitH=std::min(h,w*9/16);
+            int x=r.left+(w-fitW)/2,y=r.top+(h-fitH)/2;
+            dualFHD.letterbox|=fitW!=w||fitH!=h;
+            dualFHD.panel[i]={x,y,x+fitW,y+fitH};
+            if(secondsLimit>0)printf("DISPLAY P%d 1920x1080 -> %dx%d at %d,%d\n",i+1,fitW,fitH,x,y);
+        }
     }
-    bool paired=area.right-area.left==2*base.right;
-    if(paired||dualDisplayActive){
+    if(!windowed&&(paired||dualDisplayActive||want!=paired)){
         if(SetWindowPos(window,nullptr,area.left,area.top,area.right-area.left,area.bottom,SWP_NOZORDER|SWP_NOACTIVATE))
             dualDisplayActive=paired;
     }
+    if(!paired&&!dualDisplayActive&&dualFHD.target)dualFHD.release();
+    if(secondsLimit>0)printf("DISPLAY dual=%d canvas=%dx%d\n",dualDisplayActive,width,height);
 }
+// DirectInput wheel and XInput pad share a single set of menu actions.
+namespace controls {
+constexpr WORD ok=XINPUT_GAMEPAD_A,cancel=XINPUT_GAMEPAD_B,alt=XINPUT_GAMEPAD_X,view=XINPUT_GAMEPAD_Y,
+    start=XINPUT_GAMEPAD_START,back=XINPUT_GAMEPAD_BACK,left=XINPUT_GAMEPAD_DPAD_LEFT,right=XINPUT_GAMEPAD_DPAD_RIGHT,
+    up=XINPUT_GAMEPAD_DPAD_UP,down=XINPUT_GAMEPAD_DPAD_DOWN,lb=XINPUT_GAMEPAD_LEFT_SHOULDER,rb=XINPUT_GAMEPAD_RIGHT_SHOULDER;
+WORD wheelButtons(DWORD mask){
+    WORD result=0;
+    constexpr WORD buttons[]={alt,ok,cancel,view,rb,lb,XINPUT_GAMEPAD_LEFT_THUMB,XINPUT_GAMEPAD_RIGHT_THUMB,back,start};
+    for(int j=0;j<10;j++)if(mask&(1u<<j))result|=buttons[j];
+    if(mask&65536)result|=up;
+    if(mask&131072)result|=right;
+    if(mask&262144)result|=down;
+    if(mask&524288)result|=left;
+    return result;
+}
+WORD padMask(const XINPUT_GAMEPAD& pad,WORD prev){
+    WORD b=pad.wButtons;
+    auto axis=[&](int v,WORD pos,WORD neg){
+        if(v>(prev&pos?12500:21000))b|=pos;
+        if(v<-(prev&neg?12500:21000))b|=neg;
+    };
+    if(std::abs(int(pad.sThumbLX))>std::abs(int(pad.sThumbLY)))axis(pad.sThumbLX,right,left);
+    else axis(pad.sThumbLY,up,down);
+    return b;
+}
+int arrow(WORD b){return b&up?VK_UP:b&down?VK_DOWN:b&left?VK_LEFT:b&right?VK_RIGHT:0;}
+void setupKey(int k){SendMessageW(window,WM_KEYDOWN,k,0);}
+void dispatch(WORD b){
+    if(!b)return;
+    bool accept=b&(ok|start),reject=b&(cancel|back);
+    int dir=arrow(b);
+    if(wheels.visible){
+        if(reject)setupKey(VK_ESCAPE);
+        else if(wheels.editing>=0){if(accept)setupKey(VK_RETURN);}
+        else if(b&start)setupKey(VK_F8);
+        else if(b&alt)setupKey(VK_F7);
+        else if(b&view)setupKey(wheelFocus?'W':'Q');
+        else if(b&lb)setupKey('R');
+        else if(b&rb)setupKey(localPlayers==1?'2':'1');
+        else if(dir)wheelFocus=dir==VK_RIGHT||dir==VK_DOWN;
+        else if(accept)setupKey(wheelFocus?VK_F6:VK_F5);
+        return;
+    }
+    if(paused){
+        if(reject)action(pauseSettings?VK_ESCAPE:'P');
+        else if(b&view)setupKey(VK_F8);
+        else if(accept)action(VK_RETURN);
+        else if(dir)action(dir);
+        return;
+    }
+    if(raceReplay.playing){if(b&view)action('C');else if(accept||reject)action(VK_RETURN);return;}
+    if(race.phase!=Phase::Title){
+        if(race.phase==Phase::Racing){
+            if(b&(start|back))action('P');
+            else if(b&alt)action('H');
+        }else if(race.phase!=Phase::Countdown){
+            if(accept)action(VK_RETURN);else if(reject)action(VK_ESCAPE);else if(b&alt)action('R');
+        }
+        return;
+    }
+    const bool home=setupPage==SetupPage::Title&&!titlePitPreview;
+    if(reject){
+        if(home&&titleMenu::tool<0){family::menu=false;titleSettingsFocus=false;}
+        else action(VK_ESCAPE);
+    }else if(accept)action(VK_RETURN);
+    else if(home&&(b&alt))localPlayers=3-localPlayers;
+    else if(home&&(b&view))setupKey(VK_F8);
+    else if(home&&(b&lb))action('M');
+    else if(home&&(b&rb))action('O');
+    else if(setupPage==SetupPage::Options){
+        if(b&alt)action(VK_TAB);
+        else if(b&view)action('P');
+        else if(b&(lb|rb))action(b&lb?'A':'D');
+        else if(b&(XINPUT_GAMEPAD_LEFT_THUMB|XINPUT_GAMEPAD_RIGHT_THUMB))action('R');
+        else if(dir)action(dir);
+    }else if(setupPage==SetupPage::Soundtrack&&(b&(lb|rb)))action(b&lb?VK_PRIOR:VK_NEXT);
+    else if(dir)action(dir);
+    else if(b&(lb|rb))action(b&lb?VK_LEFT:VK_RIGHT);
+}
+void poll(){
+    static WORD held[2]{};
+    static double repeat[2]{};
+    WORD combined=0;
+    bool navigating=paused||wheels.visible||race.phase==Phase::Title;
+    for(int i=0;i<2;i++){
+        auto& w=wheels.slots[i];WORD pressed=wheelButtons(w.pressed),now=wheelButtons(w.previous);
+        auto& prev=i?secondPadPrevious:padPrevious;
+        if(getPad&&runTime>=retryPad[i]){
+            XINPUT_STATE pad{};
+            if(getPad(i,&pad)==ERROR_SUCCESS){
+                WORD buttons=padMask(pad.Gamepad,prev);
+                now|=buttons;pressed|=buttons&~prev;prev=buttons;
+            }else{prev=0;retryPad[i]=runTime+1.;}
+        }
+        WORD arrows=now&(left|right|up|down);
+        if(!navigating||!arrows||arrows!=held[i])repeat[i]=runTime+.42;
+        else if(runTime>repeat[i]){pressed|=arrows;repeat[i]=runTime+.145;}
+        held[i]=arrows;
+        if(!navigating&&i>=localPlayers)continue;
+        if(!navigating&&!demo&&race.phase==Phase::Racing&&!raceReplay.playing){
+            if((pressed&(lb|rb))==lb||(pressed&(lb|rb))==rb)race.shift(i,pressed&rb?1:-1);
+            if(pressed&view)cycleCamera(i);
+        }
+        if(navigating&&setupPage==SetupPage::Options&&!wheels.visible&&!paused&&race.phase==Phase::Title){
+
+            if(pressed&(start|ok|cancel|back))combined|=pressed;
+            else if((now&alt)&&(pressed&(left|right|up|down))){
+                if(pressed&(left|right)){modelViewer.profile=(modelViewer.profile+(pressed&left?113:1))%114;modelViewer.replay();}
+                else action(pressed&up?'=':'-');
+            }else combined|=pressed;
+        }else combined|=pressed;
+    }
+    dispatch(combined);
+}
+bool selfTest(){
+    XINPUT_GAMEPAD pad{};pad.sThumbLX=24500;
+    if(padMask(pad,0)!=right||wheelButtons(2)!=ok||wheelButtons(4)!=cancel||
+       wheelButtons(512)!=start||wheelButtons(16)!=rb||wheelButtons(32)!=lb)return false;
+    pad.sThumbLX=15500;
+    if(padMask(pad,right)!=right||padMask(pad,0))return false;
+    race.phase=Phase::Title;setupPage=SetupPage::Title;localPlayers=1;
+    dispatch(wheelButtons(131072));dispatch(wheelButtons(2));
+    if(setupPage!=SetupPage::Family)return false;
+    dispatch(cancel);dispatch(alt);
+    if(localPlayers!=2||setupPage!=SetupPage::Title)return false;
+    dispatch(ok);if(setupPage!=SetupPage::Car)return false;
+    dispatch(ok);dispatch(ok);if(setupPage!=SetupPage::Course)return false;
+    dispatch(cancel);dispatch(cancel);dispatch(cancel);
+    if(setupPage!=SetupPage::Title)return false;
+    dispatch(down);dispatch(ok);dispatch(up);
+    if(localPlayers!=1||titleMenu::tool!=-1)return false;
+    dispatch(left);dispatch(ok);if(setupPage!=SetupPage::Settings)return false;
+    dispatch(cancel);
+    race.phase=Phase::Racing;dispatch(start);if(!paused)return false;
+    dispatch(cancel);if(paused)return false;
+    race.phase=Phase::Title;
+    printf("Menu inputs OK: G923 buttons, stick, 2P selection, family, back, settings, pause\n");
+    return true;
+}
+}
+
+
 LRESULT CALLBACK procedure(HWND w,UINT msg,WPARAM wp,LPARAM lp){
+    if(msg==WM_DEVICECHANGE)wheels.rescan=true;
+    if(msg==WM_KEYDOWN&&(wp==VK_F8||wheels.visible)){
+        if(lp&(1L<<30))return 0;
+        if(!wheels.visible){
+            if(race.phase==Phase::Racing&&!paused)openPause();
+            if(race.phase==Phase::Title||paused){wheels.visible=true;wheels.notice.clear();wheels.rescan=true;}
+        }else{
+            if(wheels.editing<0){
+                if(wp==VK_LEFT||wp==VK_UP){wheelFocus=0;return 0;}
+                if(wp==VK_RIGHT||wp==VK_DOWN){wheelFocus=1;return 0;}
+                if(wp==VK_RETURN)wp=wheelFocus?VK_F6:VK_F5;
+                if(wp==VK_F5||wp==VK_F6)wheelFocus=wp==VK_F6;
+            }
+            wheels.setup(int(wp),localPlayers,race.phase==Phase::Title&&setupPage==SetupPage::Title);
+            if(!wheels.visible)for(int i=0;i<2;i++){
+                normalManual[i]=wheels.slots[i].profile.manual;
+                if(paused)race.manual[i]=normalManual[i];
+            }
+        }
+        return 0;
+    }
+
     if(msg==WM_DISPLAYCHANGE)displayChanged=true;
     if((msg==WM_KEYDOWN||msg==WM_SYSKEYDOWN)&&wp==VK_F10){
-        if(!(lp&(1L<<30)))dualRequested=!dualRequested;
+        if(!(lp&(1L<<30)))chooseDual(!dualRequested);
         return 0;
     }
     if(msg==WM_CLOSE){running=false;return 0;}
     if(msg==WM_SIZE){width=std::max(1,int(LOWORD(lp)));height=std::max(1,int(HIWORD(lp)));return 0;}
-    if(msg==WM_ACTIVATEAPP){focused=wp!=0;if(!focused){if(settingsBgmDragging)saveUserSettings();settingsBgmDragging=false;modelViewer.dragging=false;std::fill(std::begin(keys),std::end(keys),false);padPrevious=secondPadPrevious=0;if(race.phase==Phase::Racing)paused=true;}return 0;}
+    if(msg==WM_ACTIVATEAPP){mouseInput={};focused=wp!=0;if(!focused){for(auto& slot:wheels.slots)slot.clear();if(settingsBgmDragging)saveUserSettings();settingsBgmDragging=false;modelViewer.dragging=false;std::fill(std::begin(keys),std::end(keys),false);padPrevious=secondPadPrevious=0;if(race.phase==Phase::Racing&&!paused)openPause();}return 0;}
     if((msg==WM_KEYDOWN||msg==WM_KEYUP)&&wp<256){
         int key=int(wp);if(key==VK_SHIFT)key=int(MapVirtualKeyW(UINT((lp>>16)&255),MAPVK_VSC_TO_VK_EX));
         if(key==VK_CONTROL)key=(lp&(1<<24))?VK_RCONTROL:VK_LCONTROL;
         if(msg==WM_KEYDOWN){if(!keys[key])action(key);keys[key]=true;}else keys[key]=false;return 0;
     }
-    if(dualDisplayActive&&race.phase==Phase::Title&&(msg==WM_LBUTTONDOWN||msg==WM_MOUSEMOVE)
-       &&width>1&&int(short(LOWORD(lp)))>=width/2)
-        lp=MAKELPARAM(LOWORD(lp)-width/2,HIWORD(lp));
+    if(msg==WM_CAPTURECHANGED||msg==WM_CANCELMODE)mouseInput={};
+    if(msg==WM_LBUTTONUP)mouseInput.gas=false;
+    if(msg==WM_RBUTTONUP)mouseInput.brake=false;
+    if(dualDisplayActive&&(msg==WM_LBUTTONDOWN||msg==WM_RBUTTONDOWN||msg==WM_MOUSEMOVE)&&!dualFHD.pointer(lp))return 0;
+    if(wheels.visible){
+        if(msg==WM_RBUTTONDOWN)SendMessageW(w,WM_KEYDOWN,VK_ESCAPE,0);
+        if(msg==WM_LBUTTONDOWN){
+            double x=(LOWORD(lp)%pauseSpan())*1280./pauseSpan(),y=HIWORD(lp)*720./std::max(1,height);
+            int k=0;
+            if(wheels.editing>=0){if(y>=580)k=x<488?VK_RETURN:VK_ESCAPE;}
+            else if(y>=158&&y<=476){
+                wheelFocus=x>=640;
+                if(y>=396)k=(x-(wheelFocus?652:104)>185)?(wheelFocus?'W':'Q'):(wheelFocus?VK_F6:VK_F5);
+            }else if(y>=485&&y<=542)k=x<370?VK_F7:x<650?'R':wheelFocus?'W':'Q';
+            else if(y>=585&&y<=650)k=x<330?(localPlayers==1?'2':'1'):x<620?VK_RETURN:VK_F8;
+            if(k)SendMessageW(w,WM_KEYDOWN,k,0);
+        }
+        if(msg>=WM_MOUSEFIRST&&msg<=WM_MOUSELAST)return 0;
+    }
+    if(mouseDriving&&focused&&!paused&&(race.phase==Phase::Racing||race.phase==Phase::Countdown)&&!raceReplay.playing){
+        if(msg==WM_MBUTTONDOWN){action('P');return 0;}
+        if(msg==WM_LBUTTONDOWN||msg==WM_RBUTTONDOWN||msg==WM_MOUSEMOVE){
+            int px=short(LOWORD(lp));
+            int span=dualDisplayActive?pauseSpan():localPlayers==2&&splitLayout==SplitLayout::SideBySide?width/2:width;
+            if(msg==WM_LBUTTONDOWN)mouseInput.gas=true;
+            if(msg==WM_RBUTTONDOWN)mouseInput.brake=true;
+            if(msg!=WM_MOUSEMOVE)SetCapture(w);
+            mouseInput.steer=clamp((.5-px/double(std::max(1,span)))*2.8,-1.,1.);
+            return 0;
+        }
+        if((msg==WM_LBUTTONUP||msg==WM_RBUTTONUP)&&!mouseInput.gas&&!mouseInput.brake)ReleaseCapture();
+    }
+    if(msg==WM_RBUTTONDOWN){
+        if(paused)action(pauseSettings?VK_ESCAPE:'P');
+        else if(race.phase==Phase::Racing)action('P');
+        else if(race.phase!=Phase::Countdown)action(VK_ESCAPE);
+        return 0;
+    }
+    if(msg==WM_MBUTTONDOWN){if(race.phase==Phase::Racing&&!paused)cycleCamera();return 0;}
     if(msg==WM_LBUTTONDOWN){int x=int(short(LOWORD(lp))),y=int(short(HIWORD(lp)));if(viewerPointerDown(x,y))SetCapture(w);else clickAt(x,y);return 0;}
-    if(msg==WM_MOUSEMOVE){viewerPointerMove(int(short(LOWORD(lp))),int(short(HIWORD(lp))));return 0;}
+    if(msg==WM_MOUSEMOVE){
+        if(race.phase==Phase::Title&&setupPage==SetupPage::Title&&!titlePitPreview&&!wheels.visible&&!titleDrive()){
+            int px=short(LOWORD(lp)),py=short(HIWORD(lp));
+            double x=dualDisplayActive?(px%pauseSpan())*1280./pauseSpan():(px-viewX)*1280./std::max(1,viewWidth);
+            double y=dualDisplayActive?py*720./std::max(1,height):(py-height+viewY+viewHeight)*720./std::max(1,viewHeight);
+            int item=titleMenu::hit(x,y);
+            if(y>659&&titleMenu::footer(x)>=0){
+                if(titleMenu::tool!=titleMenu::footer(x))titleMenu::exiting=false;
+                titleMenu::tool=titleMenu::footer(x);
+            }
+            if(item>=0){titleMenu::tool=-1;titleMenu::exiting=false;family::menu=item==1;titleSettingsFocus=item==2;}
+        }
+        viewerPointerMove(int(short(LOWORD(lp))),int(short(HIWORD(lp))));return 0;}
     if(msg==WM_LBUTTONUP){if(settingsBgmDragging)saveUserSettings();settingsBgmDragging=false;modelViewer.dragging=false;ReleaseCapture();return 0;}
+    if(msg==WM_MOUSEWHEEL&&race.phase==Phase::Racing&&!paused){if(race.manual[0])race.shift(0,short(HIWORD(wp))>0?1:-1);else cycleCamera();return 0;}
     if(msg==WM_MOUSEWHEEL){viewerScroll(double(short(HIWORD(wp)))/120);return 0;}
     return DefWindowProcW(w,msg,wp,lp);
 }
@@ -5095,16 +7485,23 @@ std::array<KeyboardSteering,2> keyboardSteering;
 // Zero dt is a raw input query for diagnostics; the fixed simulation supplies dt.
 Input readInput(int player=0,double keyboardDt=0){
     if(!focused||paused)return{};
+    auto& wheel=wheels.slots[player];
+    // Keyboard and pad can take over without unplugging the wheel.
     // +Z forward, +Y up is right-handed: positive yaw is screen-left.
     Input in;
     if(localPlayers==1)in={double(keys[VK_LEFT]||keys['A'])-double(keys[VK_RIGHT]||keys['D']),double(keys[VK_UP]||keys['W']),double(keys[VK_DOWN]||keys['S'])};
     else if(player==0)in={double(keys['A'])-double(keys['D']),double(keys['W']),double(keys['S'])};
     else in={double(keys[VK_LEFT])-double(keys[VK_RIGHT]),double(keys[VK_UP]),double(keys[VK_DOWN])};
+    if(player==0&&mouseDriving&&(mouseInput.gas||mouseInput.brake||std::abs(mouseInput.steer)>.04)){
+        if(!in.steer)in.steer=mouseInput.steer;
+        if(mouseInput.brake){in.brake=1;in.gas=0;}else if(mouseInput.gas)in.gas=1;
+    }
     if(keyboardDt>0)in.steer=keyboardSteering[player].tick(in.steer,keyboardDt);
-    XINPUT_STATE pad{};if(getPad&&getPad(DWORD(player),&pad)==ERROR_SUCCESS){
-        auto&p=pad.Gamepad;double axis=p.sThumbLX/32767.0;if(std::abs(axis)>.15)in.steer=-clamp((axis-std::copysign(.15,axis))/.85,-1,1);
+    XINPUT_STATE pad{};if(getPad&&runTime>=retryPad[player]&&getPad(DWORD(player),&pad)==ERROR_SUCCESS){
+        auto&p=pad.Gamepad;double axis=p.sThumbLX/32767.0;if(!in.steer&&std::abs(axis)>.15)in.steer=-clamp((axis-std::copysign(.15,axis))/.85,-1,1);
         in.gas=std::max(in.gas,p.bRightTrigger/255.0);in.brake=std::max(in.brake,p.bLeftTrigger/255.0);
     }
+    if(wheel.online&&wheel.armed&&in.gas==0&&in.brake==0&&!in.steer)return wheel.input;
     return in;
 }
 // Historical entry-point name retained for isolated tests. Only user-recorded
@@ -5117,10 +7514,23 @@ void updateVRSoundEvents(){
 }
 void tickTitlePresentation(double dt){
     race.practice=false;
+    if(!titleActive||!dualDisplayActive||titlePitPreview)titleDriveRemaining=0.;
+    if(titleDriveRemaining>0.){
+        titleDriveRemaining=std::max(0.,titleDriveRemaining-dt);
+        if(titleDriveRemaining>0.)return;
+        titleCameraSerial=-1;
+        if(secondsLimit>0)printf("TITLE panorama resumed\n");
+    }
     if(!titleActive){titleActive=true;titleElapsed=0;titleFirstCourse=race.track.kind;titleStage=-1;titleCameraSerial=-1;}
     double stageBase=std::floor(titleElapsed/46.)*46.+24.;
+    const double previous=titleElapsed;
     titleElapsed=stageBase+pitMotionTime(pitElapsedTime(titleElapsed-stageBase)+dt);if(titlePitPreview&&titleElapsed>=46)titleElapsed=24+std::fmod(titleElapsed-24,22.);
     auto shot=titleShot(titleElapsed,titleFirstCourse);
+    if(dualDisplayActive&&!titlePitPreview&&shot.shot==2&&titleShot(previous,titleFirstCourse).shot==1){
+        titleDriveRemaining=8.;
+        if(secondsLimit>0)printf("TITLE dual driving demo\n");
+        return;
+    }
     if(shot.stage!=titleStage){
         titleStage=shot.stage;
         if(race.track.kind!=shot.course){race.track=Track(shot.course);std::copy(carChoices.begin(),carChoices.end(),race.carChoices.begin());race.reset(lapChoice,localPlayers);race.phase=Phase::Title;for(auto&car:race.cars)car.speed=65;clearRaceEffects();cameraReady=secondCameraReady=false;
@@ -5220,13 +7630,16 @@ void simulationStep(){
         if(oversteerPreview)input={1,1,0};
         if(brakeSmokePreview)input={0,0,1};
         if(exhaustPreview||wallPreview||offroadPreview||surfacePreview>=0)input={0,1,0};
-        if(race.phase==Phase::Racing&&!livePit.active&&livePit.enter(race.track,race.cars[0])){std::printf("APEX_LIVE_PIT_ENTER s=%.3f d=%.3f kind=%d\n",race.cars[0].s,race.cars[0].d,race.cars[0].kind);std::fflush(stdout);}
+        if(!familyGP.live&&race.phase==Phase::Racing&&!livePit.active&&livePit.enter(race.track,race.cars[0])){std::printf("APEX_LIVE_PIT_ENTER s=%.3f d=%.3f kind=%d\n",race.cars[0].s,race.cars[0].d,race.cars[0].kind);std::fflush(stdout);}
         if(livePit.active)input={};
-        if(normalDriving&&!demo&&!race.party){
+        if(familyGP.live){
+            if(!livePit.active)family::brake(0,input);
+            if(localPlayers==2)family::brake(1,second);
+        }else if(normalDriving&&!demo&&!race.party){
             if(!livePit.active)race.assistNormal(0,input);
             if(localPlayers==2)race.assistNormal(1,second);
         }
-        previousCars=race.cars;interpolationReady=true;engineThrottle=input.gas;secondEngineThrottle=second.gas;race.tick(input,1.0/120,second);updateWheelContacts();updateChassisScrape();if(livePit.active){livePit.tick(race.track,race.cars[0],1.0/120);engineThrottle=race.cars[0].throttle;if(!livePit.active){std::printf("APEX_LIVE_PIT_RELEASE s=%.3f d=%.3f completed=%d\n",race.cars[0].s,race.cars[0].d,livePit.completed);std::fflush(stdout);}}for(int p=0;p<localPlayers;p++)collisionFeedback[p].tick(1.0/120,race.cars[p].vrState.crashRemaining>0);if(race.drivers[0].finished)engineThrottle=race.cars[0].throttle;if(localPlayers==2&&race.drivers[1].finished)secondEngineThrottle=race.cars[1].throttle;updateVRSoundEvents();
+        previousCars=race.cars;interpolationReady=true;engineThrottle=input.gas;secondEngineThrottle=second.gas;race.tick(input,1.0/120,second);if(familyGP.live){family::step();if(!familyGP.live)return;}updateWheelContacts();updateChassisScrape();if(livePit.active){livePit.tick(race.track,race.cars[0],1.0/120);engineThrottle=race.cars[0].throttle;if(!livePit.active){std::printf("APEX_LIVE_PIT_RELEASE s=%.3f d=%.3f completed=%d\n",race.cars[0].s,race.cars[0].d,livePit.completed);std::fflush(stdout);}}for(int p=0;p<localPlayers;p++)collisionFeedback[p].tick(1.0/120,race.cars[p].vrState.crashRemaining>0);if(race.drivers[0].finished)engineThrottle=race.cars[0].throttle;if(localPlayers==2&&race.drivers[1].finished)secondEngineThrottle=race.cars[1].throttle;updateVRSoundEvents();
         if(localPlayers==1&&raceReplay.armed&&(race.phase==Phase::Racing||race.phase==Phase::Finished)){if(raceReplay.frames.empty())raceReplay.parkStart=parkRideTime;raceReplay.record(race.cars,1./120,race.drivers[0].finished,livePit.active,livePit.elapsed,livePit.approach);}
         if(race.phase==Phase::Racing||race.phase==Phase::Finished)raceTiming.tick(race.cars,race.clock);
         vrGroundFX.tick(race.track,race.cars,1.0/120,race.phase==Phase::Racing,&groundSurfaces[race.track.kind],localPlayers);tickVehicleParticles(1.0/120,race.phase==Phase::Racing);tickTireSmoke(1./120,race.phase==Phase::Racing);
@@ -5421,29 +7834,177 @@ void renderAudio(short*samples,size_t count){
     if(count&1)samples[count-1]=0;
 }
 
-// Stream the optional local PCM bank or procedural fallback.
+// The mixer reads live race state, so service it on the game thread.
 struct Sound {
-    HWAVEOUT out=nullptr;WAVEHDR headers[3]{};std::array<std::array<short,512>,3> data{};
-    void open(){WAVEFORMATEX fmt{WAVE_FORMAT_PCM,2,22050,88200,4,16,0};if(waveOutOpen(&out,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)out=nullptr;}
-    void tick(){if(!out)return;for(int i=0;i<3;i++){
-        auto&h=headers[i];if((h.dwFlags&WHDR_PREPARED)&&!(h.dwFlags&WHDR_DONE))continue;
-        if(h.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(out,&h,sizeof(h));
-        renderAudio(data[i].data(),data[i].size());
-        h={};h.lpData=reinterpret_cast<LPSTR>(data[i].data());h.dwBufferLength=DWORD(data[i].size()*sizeof(short));waveOutPrepareHeader(out,&h,sizeof(h));waveOutWrite(out,&h,sizeof(h));
-    }}
-    ~Sound(){if(out){waveOutReset(out);for(auto&h:headers)if(h.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(out,&h,sizeof(h));waveOutClose(out);}}
+    static constexpr int slots=10;
+    HWAVEOUT out=nullptr;
+    WAVEHDR header[slots]{};
+    std::array<std::array<short,512>,slots> data{};
+    int head=0,queued=0,blocks=0,drains=0,errors=0;
+    bool ready=false;
+    void open(){
+        WAVEFORMATEX fmt{WAVE_FORMAT_PCM,2,22050,88200,4,16,0};
+        if(waveOutOpen(&out,WAVE_MAPPER,&fmt,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR){
+            out=nullptr; ++errors;return;
+        }
+        for(int i=0;i<slots;i++){
+            auto& h=header[i];
+            h.lpData=reinterpret_cast<LPSTR>(data[i].data());
+            h.dwBufferLength=DWORD(data[i].size()*sizeof(short));
+            if(waveOutPrepareHeader(out,&h,sizeof(h))!=MMSYSERR_NOERROR){++errors;return;}
+        }
+        ready=true;
+        audioPump=[this]{tick();};
+    }
+    void tick(){
+        if(!ready)return;
+        while(queued&&(header[head].dwFlags&WHDR_DONE)){
+            head=(head+1)%slots;
+            --queued;
+        }
+        const bool prime=queued==0;
+        if(prime){
+            if(blocks){++drains;if(secondsLimit>0)printf("audio empty at %.3f s\n",runTime);}
+            waveOutPause(out);
+        }
+        // About 93 ms for driving, 116 ms while title scenery changes.
+        const int target=race.phase==Phase::Title?slots:8;
+        while(queued<target){
+            const int i=(head+queued)%slots;
+            auto& h=header[i];
+            renderAudio(data[i].data(),data[i].size());
+            if(prime&&queued==0){
+                // Ramp the first 2 ms after startup or an output interruption.
+                for(int j=0;j<44;j++)for(int c=0;c<2;c++)data[i][2*j+c]=short(int(data[i][2*j+c])*j/44);
+            }
+            if(waveOutWrite(out,&h,sizeof(h))!=MMSYSERR_NOERROR){++errors;break;}
+            ++queued;++blocks;
+        }
+        if(prime&&waveOutRestart(out)!=MMSYSERR_NOERROR)++errors;
+    }
+    ~Sound(){
+        audioPump={};
+        if(secondsLimit>0)printf("audio blocks=%d empty=%d errors=%d\n",blocks,drains,errors);
+        if(!out)return;
+        waveOutReset(out);
+        for(auto&h:header)if(h.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(out,&h,sizeof(h));
+        waveOutClose(out);
+    }
 };
 std::array<XINPUT_STATE,2> simulatedPads{};
 DWORD WINAPI simulatedGetPad(DWORD index,XINPUT_STATE*out){if(index>=2)return ERROR_DEVICE_NOT_CONNECTED;*out=simulatedPads[index];return ERROR_SUCCESS;}
 }
+// The composed Windows desktop can pace a completed frame without the
+// driver blocking once for each viewport. Swap only after both HUDs.
+class DisplaySync {
+    using SwapInterval=BOOL(WINAPI*)(int);
+    using Compositor=HRESULT(WINAPI*)();
+    HMODULE module=nullptr;
+    Compositor flush=nullptr;
+    HWND hwnd=nullptr;
+    HMONITOR monitor=nullptr;
+    int hz=0;
+    bool driver=false;
+    double nextCheck=0;
+public:
+    ~DisplaySync(){if(module)FreeLibrary(module);}
+    void refresh(){
+        auto current=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+        MONITORINFOEXW info{};info.cbSize=sizeof(info);
+        DEVMODEW mode{};mode.dmSize=sizeof(mode);
+        int rate=0;
+        if(GetMonitorInfoW(current,&info)&&EnumDisplaySettingsW(info.szDevice,ENUM_CURRENT_SETTINGS,&mode))
+            rate=int(mode.dmDisplayFrequency);
+        if(current!=monitor||rate!=hz){
+            monitor=current;hz=rate;
+            if(secondsLimit>0)printf("PRESENT double=1 mode=%s hz=%d\n",driver?"driver":flush?"desktop":"timer",hz);
+        }
+    }
+    void init(HWND window){
+        hwnd=window;
+        const wchar_t* setting=_wgetenv(L"APEX_VSYNC");
+        const bool off=setting&&(!wcscmp(setting,L"0")||!_wcsicmp(setting,L"off"));
+        const bool explicitDriver=setting&&!_wcsicmp(setting,L"driver");
+        if(!off&&!explicitDriver){
+            module=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if(module)flush=reinterpret_cast<Compositor>(GetProcAddress(module,"DwmFlush"));
+        }
+        auto proc=wglGetProcAddress("wglSwapIntervalEXT");
+        if(reinterpret_cast<uintptr_t>(proc)>3&&reinterpret_cast<uintptr_t>(proc)!=uintptr_t(-1)){
+            auto interval=reinterpret_cast<SwapInterval>(proc);
+            driver=!off&&!flush;
+            if(!interval(driver?1:0))driver=false;
+        }
+        refresh();
+    }
+    bool present(HDC dc){
+        if(runTime>=nextCheck){refresh();nextCheck=runTime+2.;}
+        if(!SwapBuffers(dc)){running=false;return false;}
+        if(IsIconic(hwnd))return false;
+        if(flush&&FAILED(flush())){flush=nullptr;return false;}
+        return (flush||driver)&&hz>=50&&hz<=60;
+    }
+};
+// Absolute frame deadlines prevent timer overshoot accumulating every frame.
+class FrameClock {
+    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_MODIFY_STATE|SYNCHRONIZE);
+    bool fallback=!timer&&timeBeginPeriod(1)==TIMERR_NOERROR;
+    double deadline=0;
+    std::vector<double> samples;
+public:
+    ~FrameClock(){
+        if(timer)CloseHandle(timer);
+        if(fallback)timeEndPeriod(1);
+        if(samples.empty())return;
+        std::sort(samples.begin(),samples.end());
+        double sum=0;int slow=0;
+        for(double ms:samples){sum+=ms;slow+=ms>20.;}
+        printf("FRAME steady count=%zu fps=%.3f p95=%.3fms p99=%.3fms max=%.3fms over20=%d\n",
+            samples.size(),1000.*samples.size()/sum,samples[size_t(.95*(samples.size()-1))],
+            samples[size_t(.99*(samples.size()-1))],samples.back(),slow);
+    }
+    void wait(double start,double freq,double elapsed,bool synced){
+        if(secondsLimit>0&&runTime-elapsed>=1.)samples.push_back(elapsed*1000.);
+        // No second 60 Hz sleep after an actual refresh. If a driver ignores
+        // the request or the compositor returns early, retain the timer cap.
+        if(synced){
+            LARGE_INTEGER end;QueryPerformanceCounter(&end);
+            if((end.QuadPart-start)/freq>=.013){deadline=0;return;}
+        }
+        const double step=freq/60.;
+        if(!deadline||start-deadline>step)deadline=start;
+        deadline+=step;
+        LARGE_INTEGER now;
+        for(;;){
+            QueryPerformanceCounter(&now);
+            double left=(deadline-now.QuadPart)/freq;
+            if(left<=0.)break;
+            if(timer&&left>.001){
+                LARGE_INTEGER due;
+                due.QuadPart=-LONGLONG((left-.00075)*1.e7);
+                if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
+                    WaitForSingleObject(timer,20);continue;
+                }
+            }
+            if(left>.002)Sleep(DWORD(left*1000.-1.5));
+            else YieldProcessor();
+        }
+    }
+};
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     int argc=0,initialCourse=1;LPWSTR*argv=CommandLineToArgvW(GetCommandLineW(),&argc);bool test=false;
     bool diagnostic=false;bool explicitLaps=false;
+    bool familyCheck=false;
     for(int i=1;i<argc;i++)if(std::wstring(argv[i])==L"--self-test"||std::wstring(argv[i])==L"--seconds")diagnostic=true;if(!diagnostic){const wchar_t*root=_wgetenv(L"APPDATA");if(root)loadUserSettings(std::filesystem::path(root)/L"Hidecade/APEX CIRCUIT/settings.conf");}
+    if(diagnostic)dualRequested=false;
     for(int i=1;i<argc;i++){
         std::wstring arg=argv[i];if(arg==L"--self-test")test=true;else if(arg==L"--demo")demo=true;else if(arg==L"--settings")setupPage=SetupPage::Settings;else if(arg==L"--bgm-volume"&&i+1<argc)changeBgmVolume(_wtof(argv[++i])/100);else if(arg==L"--window")windowed=true;
         else if(arg==L"--laps"&&i+1<argc){lapChoice=_wtoi(argv[++i])==5?5:3;explicitLaps=true;}
-        else if(arg==L"--dual-monitor")dualRequested=true;
+        else if(arg==L"--wheel-setup")wheels.visible=true;
+        else if(arg==L"--dual-monitor"||arg==L"--dual-fhd")dualRequested=true;
+        else if(arg==L"--single-display")dualRequested=false;
+        else if(arg==L"--family")setupPage=SetupPage::Family;
+        else if(diagnostic&&arg==L"--family-check"){setupPage=SetupPage::Family;familyCheck=true;}
         else if(arg==L"--players"&&i+1<argc)localPlayers=_wtoi(argv[++i])==2?2:1;
         else if(arg==L"--car"&&i+1<argc)carChoices[0]=int(clamp(_wtoi(argv[++i]),0,carKindCount-1));
         else if(arg==L"--car2"&&i+1<argc)carChoices[1]=int(clamp(_wtoi(argv[++i]),0,carKindCount-1));
@@ -5451,6 +8012,16 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         else if(arg==L"--course"&&i+1<argc)courseChoice=initialCourse=int(clamp(_wtoi(argv[++i]),0,maxCourseCount-1));
         else if(arg==L"--preview-setup"&&i+1<argc){std::wstring page=argv[++i];setupRacePreview=page==L"start";setupPage=page==L"course"?SetupPage::Course:SetupPage::Car;}
         else if(arg==L"--preview-landmark"&&i+1<argc){std::wstring name=argv[++i];landmarkPreview=name==L"coaster"?11:name==L"forest-coast"?10:name==L"harbor"?8:name==L"night-overview"?9:name==L"grandstand"?7:name==L"coast"?6:name==L"river"?5:name==L"park"?4:name==L"wheel"?0:name==L"pyramids"?1:name==L"sphinx"?2:3;demo=true;}
+        else if(diagnostic&&arg==L"--pause-test"){pauseTest=true;demo=true;}
+        else if(diagnostic&&arg==L"--ridge-preview"&&i+1<argc)ridgePreview=std::clamp(_wtoi(argv[++i]),0,31);
+        else if(diagnostic&&arg==L"--garage-preview")garagePreview=true;
+        else if(diagnostic&&arg==L"--service-preview")servicePreview=true;
+        else if(diagnostic&&arg==L"--bridge-preview"&&i+1<argc)courseTex::bridgePreview=std::clamp(_wtoi(argv[++i]),0,1);
+        else if(diagnostic&&arg==L"--edge-preview"&&i+1<argc)edgePreview=_wtoi(argv[++i]);
+        else if(diagnostic&&arg==L"--shadow-preview"&&i+1<argc){shadowPreview=_wtof(argv[++i]);demo=true;}
+        else if(diagnostic&&arg==L"--tree-preview"&&i+1<argc)treePreview=_wtoi(argv[++i]);
+        else if(diagnostic&&arg==L"--tower-preview")towerPreview=true;
+        else if(diagnostic&&arg==L"--tyre-preview"&&i+1<argc)tyrePreview=_wtoi(argv[++i]);
         else if(arg==L"--seconds"&&i+1<argc)secondsLimit=std::max(0.0,_wtof(argv[++i]));
         else if(arg==L"--volume"&&i+1<argc)volume=clamp(_wtof(argv[++i])/100,0,1);
         else if(arg==L"--aspect"&&i+1<argc)displayAspect=clamp(_wtof(argv[++i]),1.2,3.6);
@@ -5465,6 +8036,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         else if(arg==L"--preview-oversteer")oversteerPreview=true;
         else if(arg==L"--preview-exhaust")exhaustPreview=true;
         else if(arg==L"--preview-wall")wallPreview=true;
+        else if(diagnostic&&arg==L"--preview-scuff")scuffPreview=true;
         else if(arg==L"--preview-tires")tiresPreview=true;
         else if(arg==L"--preview-offroad")offroadPreview=true;
         else if(arg==L"--preview-verge"){raisedVergePreview=true;surfacePreview=1;demo=true;}
@@ -5476,6 +8048,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     wchar_t exe[MAX_PATH];GetModuleFileNameW(nullptr,exe,MAX_PATH);
     std::filesystem::path assetRoot=std::filesystem::path(exe).parent_path()/L"ApexAssets";
     std::string courseError;if(!std::filesystem::exists(assetRoot/"courses")){MessageBoxW(nullptr,L"Copy ApexAssets next to the executable.",L"APEX CIRCUIT",MB_ICONERROR);return 7;}
+    familyGP.init(assetRoot,userSettingsPath.empty()?std::filesystem::path{}:userSettingsPath.parent_path()/"FamilyGP.dat");
     if(!Track::loadAuthored(assetRoot/"courses",courseError)){std::fprintf(stderr,"%s\n",courseError.c_str());return 7;}
     if(!pitMotion.load(assetRoot/"pit.motion",courseError))return 18;
     if(!nativePitCrew.load(assetRoot/"pit-native.mesh",courseError))return 18;nativePitTextures.fill(0);if(nativePitCrew.jointCount==66&&!pitSuit.load(assetRoot/"pit-suit.mask",nativePitCrew))return 18;
@@ -5512,6 +8085,50 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     if(std::filesystem::exists(assetRoot/"ceremony-car-occupants.mask")){std::string error;if(!carOccupants.load(assetRoot/"ceremony-car-occupants.mask",carMeshes,error)){std::fprintf(stderr,"%s\n",error.c_str());return 6;}}
     std::copy(carChoices.begin(),carChoices.end(),race.carChoices.begin());for(int i=0;i<2;i++)race.cars[i].kind=carChoices[i];
     if(test){
+        for(int k:{0,1,6,4}){
+            race.track=Track(k);
+            const auto& t=race.track;
+            if(k==1){
+                CourseBoundarySafety audit;
+                audit.prepare(t,courseScenes[k],groundSurfaces[k]);
+                std::printf("Desert fence skipped=%zu\n",audit.rearStacks);
+            }
+            int contacts=0,failed=0,faces=0;
+            for(double s=0;s<t.size;s+=.5)for(int side:{-1,1}){
+                double edge=t.boundaryEdge(s,side);
+                if(t.authoredBarrier(s,side).distance>0)++faces;
+                if(!t.boundaryHasBarrier(s,side)||t.pitDivider(s,3))continue;
+                Car probe{};probe.kind=0;probe.s=s;probe.d=side*(edge+.1);
+                probe.heading=side*.25;probe.speed=35;
+                race.resolveBoundary(probe,1./120);
+                ++contacts;
+                if(!probe.wallContact||!(side*probe.d<edge))++failed;
+                if(k==1&&s>=Track::fenceStart&&t.fencePanel(int((s-Track::fenceStart)/4))
+                    &&edge>Track::fenceOffset-.055+1e-6)++failed;
+            }
+            std::printf("Barrier %d faces=%d contacts=%d failed=%d\n",k,faces,contacts,failed);
+            if(failed)return 48;
+        }
+        if(!familyTest())return 49;
+        if(!wheelio::test()||!controls::selfTest())return 39;
+        // Feed two opposite physical controls through the production input path.
+        localPlayers=2;race.track=Track(0);race.reset(3,2,false);race.phase=Phase::Racing;
+        race.nonContact=true;
+        wheelio::Axes neutral{32768,65535,0,0,0,65535};
+        for(int driver=0;driver<2;driver++){
+            auto& s=wheels.slots[driver];s.update(neutral,0);
+            auto a=neutral;a[0]=driver?65535:0;a[driver?5:1]=0;
+            s.update(a,0);
+        }
+        const auto p1=readInput(0),p2=readInput(1);
+        if(!p1.wheel||!p2.wheel||p1.steer!=1||p2.steer!=-1||p1.gas!=1||p2.gas!=0||p2.brake!=1)return 40;
+        race.manual[0]=race.manual[1]=true;race.shift(0,1);race.shift(1,-1);
+        if(race.shiftRequest[0]!=1||race.shiftRequest[1]!=-1)return 41;
+        race.manual={};race.shiftRequest={};
+        for(int j=0;j<90;j++)race.tick({0,p1.gas,p1.brake,true},1./120,{0,p2.gas,p2.brake,true});
+        printf("Wheel simulation: P1 %.2f m/s, P2 %.2f m/s\n",race.cars[0].speed,race.cars[1].speed);
+        if(!(race.cars[0].speed>race.cars[1].speed+1))return 42;
+        printf("Dual wheel test OK: independent axes, reconnect interlock, swap, calibration, profiles\n");
         for(int k=0;k<carKindCount;k++)if(modelMesh(k).triangles.empty())return 6;
         for(int k:Track::raceCourseIds())if(!courseScenes[k].present)return 8;
         return 0;
@@ -5520,7 +8137,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     initialCourse=courseChoice=Track::resolveCourse(initialCourse);
     race.track=Track(initialCourse);
     for(auto&c:race.cars)c.speed=38;
-    SetProcessDPIAware();WNDCLASSW wc{};wc.style=CS_OWNDC;wc.lpfnWndProc=procedure;wc.hInstance=instance;wc.lpszClassName=L"PolygonApexCircuit";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    auto dpi=reinterpret_cast<BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT)>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetProcessDpiAwarenessContext"));
+    if(!dpi||!dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))SetProcessDPIAware();
+    WNDCLASSW wc{};wc.style=CS_OWNDC;wc.lpfnWndProc=procedure;wc.hInstance=instance;wc.lpszClassName=L"PolygonApexCircuit";wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hIcon=LoadIconW(nullptr,IDI_APPLICATION);RegisterClassW(&wc);
     if(windowed)height=int(width/displayAspect);
     DWORD style=windowed?WS_OVERLAPPEDWINDOW:WS_POPUP;RECT rect{0,0,width,height};AdjustWindowRect(&rect,style,FALSE);
@@ -5529,9 +8148,26 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     if(!window)return 2;
     dc=GetDC(window);PIXELFORMATDESCRIPTOR pfd{};pfd.nSize=sizeof(pfd);pfd.nVersion=1;pfd.dwFlags=PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;pfd.iPixelType=PFD_TYPE_RGBA;pfd.cColorBits=24;pfd.cDepthBits=24;pfd.cStencilBits=8;
     int pixel=ChoosePixelFormat(dc,&pfd);if(!pixel||!SetPixelFormat(dc,pixel,&pfd))return 3;context=wglCreateContext(dc);if(!context||!wglMakeCurrent(dc,context))return 4;
-    using SwapInterval=BOOL(WINAPI*)(int);SwapInterval swapInterval=nullptr;auto swapProc=wglGetProcAddress("wglSwapIntervalEXT");std::memcpy(&swapInterval,&swapProc,sizeof(swapInterval));if(swapInterval)swapInterval(1);
+    if(secondsLimit>0)std::printf("GL %s %s\n",glGetString(GL_RENDERER),glGetString(GL_VERSION)); int countFrames=0; double sampleStart=0;
+    GLboolean buffered=GL_FALSE;glGetBooleanv(GL_DOUBLEBUFFER,&buffered);
+    if(!buffered)return 3;
+    DisplaySync sync;
+    sync.init(window);
     glDisable(GL_CULL_FACE);glShadeModel(GL_FLAT);GLint stencilBits=0;glGetIntegerv(GL_STENCIL_BITS,&stencilBits);shadowStencil=stencilBits>0;
+    courseTex::load(assetRoot/"courses");courseFX::init();
+    if(courseTex::bridgeReady){
+        courseTex::visitorLists=glGenLists(12);
+        if(courseTex::visitorLists)for(int i=0;i<12;i++){
+            glNewList(courseTex::visitorLists+i,GL_COMPILE);
+            courseTex::visitorBody(i);glEndList();
+        }
+    }
     buildCourse();buildCars();buildClouds();preparePitPresentationResources();xinput=LoadLibraryW(L"xinput1_4.dll");if(!xinput)xinput=LoadLibraryW(L"xinput9_1_0.dll");if(xinput){auto proc=GetProcAddress(xinput,"XInputGetState");std::memcpy(&getPad,&proc,sizeof(getPad));auto rumble=GetProcAddress(xinput,"XInputSetState");std::memcpy(&setPad,&rumble,sizeof(setPad));}
+    if(setupPage==SetupPage::Family)family::open();
+    if(servicePreview)action('I');
+    if(diagnostic&&familyCheck&&setupPage==SetupPage::Family){
+        if(!familyFlowCheck(capturePath))return 51;
+    }
     if(demo){double start=race.cars[0].s;race.reset(lapChoice,localPlayers);race.phase=Phase::Racing;for(int i=0;i<16;i++)race.cars[i].s+=start;}
     std::ofstream tourLog;
     if(!tourOutput.empty()){
@@ -5547,53 +8183,72 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
     if(surfacePreview>=0&&!prepareSurfacePreview())return 15;
     if(offroadPreview){race.reset(lapChoice);race.phase=Phase::Racing;for(int i=0;i<16;i++)race.cars[i].s=500+i*30;race.cars[0].s=100;race.cars[0].d=9;race.cars[0].speed=55;demo=true;}
     if(setupRacePreview){race.phase=Phase::Title;setupPage=SetupPage::Title;action(VK_RETURN);for(int player=0;player<localPlayers;player++)action(VK_RETURN);action(VK_RETURN);}
-    ShowWindow(window,SW_SHOW);UpdateWindow(window);Sound sound;sound.open();
+    ShowWindow(window,SW_SHOW);UpdateWindow(window);Sound sound;bool startedAudio=false;
+    wheels.init(window,diagnostic);wheels.scan();
+    for(int i=0;i<2;i++)normalManual[i]=wheels.slots[i].profile.manual;
+    FrameClock pacing;
     LARGE_INTEGER freq,last;QueryPerformanceFrequency(&freq);QueryPerformanceCounter(&last);double accumulator=0;int exitCode=0;
     while(running){
         MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){if(msg.message==WM_QUIT)running=false;TranslateMessage(&msg);DispatchMessageW(&msg);}if(!running)break;
-        LARGE_INTEGER now;QueryPerformanceCounter(&now);double elapsed=double(now.QuadPart-last.QuadPart)/freq.QuadPart;last=now;runTime+=elapsed;frameDelta=elapsed;cameraFlash=std::max(0.0,cameraFlash-elapsed);secondCameraFlash=std::max(0.0,secondCameraFlash-elapsed);
-        if(focused&&getPad){WORD presses[2]={};for(int player=0;player<localPlayers;player++){
-            XINPUT_STATE p{};auto&previous=player==0?padPrevious:secondPadPrevious;
-            if(getPad(DWORD(player),&p)==ERROR_SUCCESS){presses[player]=p.Gamepad.wButtons&~previous;previous=p.Gamepad.wButtons;}else previous=0;
-            if(presses[player]&XINPUT_GAMEPAD_Y)cycleCamera(player);
+        LARGE_INTEGER now;QueryPerformanceCounter(&now);double elapsed=double(now.QuadPart-last.QuadPart)/freq.QuadPart;last=now;runTime+=elapsed;frameDelta=elapsed;if(secondsLimit>0 && ++countFrames && runTime-sampleStart>=1){std::printf("FPS %.2f\n",countFrames/(runTime-sampleStart));countFrames=0;sampleStart=runTime;}cameraFlash=std::max(0.0,cameraFlash-elapsed);secondCameraFlash=std::max(0.0,secondCameraFlash-elapsed);
+        dualBudget.tick(dualDisplayActive&&!paused&&race.phase==Phase::Racing&&runTime>1.,elapsed);
+        if(focused&&!paused&&race.phase==Phase::Racing&&runTime>1.&&elapsed<.1){
+            // Hysteresis prevents a single slow frame from moving the LOD threshold.
+            if(elapsed>.0185)sceneLoad=std::min(1.,sceneLoad+.032);
+            else if(elapsed<.0172)sceneLoad=std::max(0.,sceneLoad-.002);
         }
-        WORD shared=presses[0]|presses[1];if(shared&XINPUT_GAMEPAD_START)action(race.phase==Phase::Title||race.phase==Phase::Finished||race.phase==Phase::GameOver?VK_RETURN:'P');
-        else if(race.phase==Phase::Title&&(shared&XINPUT_GAMEPAD_A))action(VK_RETURN);
-        if(shared&XINPUT_GAMEPAD_BACK)action(VK_ESCAPE);
-        if(shared&XINPUT_GAMEPAD_DPAD_LEFT)action(VK_LEFT);
-        else if(shared&XINPUT_GAMEPAD_DPAD_RIGHT)action(VK_RIGHT);
-        if(shared&(XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_DPAD_DOWN))action(VK_UP);}
+        if(wheels.poll(focused,localPlayers)&&race.phase==Phase::Racing&&!demo&&!paused){
+            openPause();wheels.notice="WHEEL DISCONNECTED - CHECK USB";wheels.visible=true;
+        }
+        if(focused)controls::poll();
         // Diagnostic tour keeps every 120 Hz physics step, but advances one
         // simulated second per rendered frame. Normal play is unchanged.
         accumulator+=tourOutput.empty()?std::min(elapsed,.10):1.0;while(accumulator>=1.0/120){
-            simulationStep();
+            if(shadowPreview>=0){
+                race.cars[0].s=shadowPreview;race.cars[0].d=0;
+            }else simulationStep();
             accumulator-=1.0/120;
         }
-        if(setPad)for(int p=0;p<2;p++){double strength=p<localPlayers&&focused&&!paused&&!demo&&race.phase==Phase::Racing&&!race.driverDone(p)?collisionFeedback[p].level():0;XINPUT_VIBRATION vibration{WORD(strength*50000),WORD(strength*65535)};setPad(DWORD(p),&vibration);}
+        if(setPad)for(int p=0;p<2;p++){if(wheels.slots[p].online)continue;double strength=p<localPlayers&&focused&&!paused&&!demo&&race.phase==Phase::Racing&&!race.driverDone(p)?collisionFeedback[p].level():0;XINPUT_VIBRATION vibration{WORD(strength*50000),WORD(strength*65535)};if(runTime>=retryPad[p]&&p<localPlayers)setPad(DWORD(p),&vibration);}
         if(race.phase==Phase::Finished&&finishAt==-1)finishAt=runTime;
         if(!paused)for(auto&jolt:cameraJolt)jolt*=std::exp(-elapsed*15);
         renderAlpha=accumulator*120;sound.tick();updateWindowsDisplays();
-        panoramicTitle=dualDisplayActive&&race.phase==Phase::Title&&setupPage==SetupPage::Title&&!titlePitPreview&&!podiumDemo&&carPreview<0;
-        if(panoramicTitle){
-            const double savedAspect=displayAspect;
-            displayAspect=double(width)/std::max(1,height);
-            render();
-            displayAspect=savedAspect;
-        }else if(dualDisplayActive&&race.phase==Phase::Title){
-            const int span=width;
-            width=span/2;
-            render();
-            glPushAttrib(GL_ALL_ATTRIB_BITS);
-            glViewport(0,0,span,height);
-            glDisable(GL_SCISSOR_TEST);glDisable(GL_DEPTH_TEST);glDisable(GL_BLEND);
-            glDisable(GL_ALPHA_TEST);glDisable(GL_STENCIL_TEST);glDisable(GL_FOG);glDisable(GL_TEXTURE_2D);
-            glMatrixMode(GL_PROJECTION);glPushMatrix();glLoadIdentity();
-            glMatrixMode(GL_MODELVIEW);glPushMatrix();glLoadIdentity();
-            glReadBuffer(GL_BACK);glRasterPos2f(0,-1);glPixelZoom(1,1);
-            glCopyPixels(0,0,width,height,GL_COLOR);
-            glPopMatrix();glMatrixMode(GL_PROJECTION);glPopMatrix();glPopAttrib();
-            width=span;
-        }else render();
+        panoramicTitle=dualDisplayActive&&race.phase==Phase::Title&&setupPage==SetupPage::Title&&!titlePitPreview;
+        if(dualDisplayActive)dualFHD.begin();
+        render();
+        if(paused&&race.phase==Phase::Racing)pauseUI();
+        if(wheels.visible)wheelPanel();
+        if(pauseTest){
+            static int stage=0;static double stopped=0;
+            auto click=[&](int x,int y){clickAt(x*pauseSpan()/1280,y*height/720);};
+            if(stage==0&&race.clock>.25){stopped=race.clock;action('P');stage++;}
+            else if(stage==1){
+                if(!paused||race.clock!=stopped||!capture(capturePath+L".menu.bmp"))return 31;
+                if(localPlayers==2)click(pauseLeft()+100,388);
+                else{action(VK_UP);action(VK_UP);action(VK_RETURN);}
+                stage++;
+            }else if(stage==2){
+                if(!pauseSettings||race.clock!=stopped||!capture(capturePath+L".settings.bmp"))return 32;
+                if(localPlayers==2){click(640,630);click(pauseLeft()+100,240);}
+                else{action(VK_ESCAPE);action(VK_DOWN);action(VK_DOWN);action(VK_RETURN);}
+                stage++;
+            }else if(stage==3&&race.clock>stopped){
+                action('P');
+                if(localPlayers==2)click(pauseLeft()+100,315);
+                else{action(VK_DOWN);action(VK_RETURN);}
+                if(paused||race.clock>0||race.phase!=Phase::Countdown)return 33;
+                stage++;
+            }else if(stage==4&&race.phase==Phase::Racing){
+                action('P');action(VK_UP);stage++;
+            }else if(stage==5){
+                if(!paused||pauseFocus!=3||!capture(capturePath+L".return.bmp"))return 35;
+                if(localPlayers==2)click(pauseLeft()+100,462);
+                else action(VK_RETURN);
+                if(paused||race.phase!=Phase::Title||setupPage!=SetupPage::Title)return 36;
+                printf("PAUSE TEST OK: freeze settings resume restart return to title\n");stage++;
+            }
+            if(secondsLimit>0&&runTime>=secondsLimit&&stage!=6)exitCode=34;
+        }
         bool done=secondsLimit>0&&runTime>=secondsLimit;
         if(!tourOutput.empty()){
             const auto&car=race.cars[0];
@@ -5606,11 +8261,26 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
             }
             if(complete||race.clock>650||race.phase==Phase::GameOver)done=true;
         }
+        if(done&&panoramicTitle&&!capturePath.empty()&&!capture(capturePath+L".panorama.bmp"))exitCode=5;
+        if(dualDisplayActive)dualFHD.finish();
+        if(done&&secondsLimit>0)printf("APEX final GL error=%x reflections=%d shadows=%d\n",glGetError(),int(environmentMapEnabled),int(fixedCourseShadowsEnabled));
         if(done&&!capture(capturePath))exitCode=5;
-        SwapBuffers(dc);if(done)running=false;
-        // Yield without busy-spinning if a driver does not expose swap interval.
-        Sleep(1);
+        sound.tick();
+        bool synced=sync.present(dc);
+        if(!running)exitCode=43;
+        // Shader compilation and initial GPU uploads may stall the first presentation.
+        if(!startedAudio){sound.open();sound.tick();startedAudio=true;}
+        if(done)running=false;
+        if(running)pacing.wait(double(now.QuadPart),double(freq.QuadPart),elapsed,synced);
     }
+    if(dualFHD.target)dualFHD.release();
+    for(auto& buffer:courseFX::sceneBuffers)if(buffer.texture)glDeleteTextures(1,&buffer.texture);
+    if(courseFX::resolveProgram)courseFX::release(courseFX::resolveProgram);
+    courseFX::releaseVehicleShadow();
+    if(courseFX::program)courseFX::release(courseFX::program);
+    if(courseTex::visitorLists)glDeleteLists(courseTex::visitorLists,12);
+    glDeleteTextures(courseTex::Total,courseTex::id);
+    for(auto& bg:backgrounds)bg.clear();
     saveUserSettings();toonRenderer.release();clearJapaneseFont();for(auto list:fonts)if(list)glDeleteLists(list,128);
     if(sideFontTexture)glDeleteTextures(1,&sideFontTexture);
     if(regularFontTexture)glDeleteTextures(1,&regularFontTexture);
@@ -5627,7 +8297,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int){
         for(const auto& car:model.intact)for(auto list:car)if(list)glDeleteLists(list,1);
         for(const auto& part:model.damaged)for(const auto& side:part)for(auto list:side)if(list)glDeleteLists(list,1);
     }
+    wheels.shutdown();
     wglMakeCurrent(nullptr,nullptr);wglDeleteContext(context);ReleaseDC(window,dc);DestroyWindow(window);if(setPad){XINPUT_VIBRATION off{};setPad(0,&off);setPad(1,&off);}if(xinput)FreeLibrary(xinput);if(wc.hIcon)DestroyIcon(wc.hIcon);
     return exitCode;
 }
-

@@ -19,7 +19,8 @@ struct CourseBoundarySafety {
  static double dot(Vec a,Vec b){return a.x*b.x+a.y*b.y+a.z*b.z;}
  static bool beginnerBarrierName(const std::string& name){
   return name.starts_with("APEX_AUTHORED_GUARDRAIL_")||name=="APEX_BEGINNER_GRANDSTAND_STEPPED_CONCRETE"
-      ||name=="APEX_BOUNDARY_SAFETY_TYRE_BARRIER";
+      ||name=="APEX_BOUNDARY_SAFETY_TYRE_BARRIER"||name=="COURSE_CONTINUOUS_OUTER_TYRE_ROW"
+      ||name=="APEX_LAKESIDE_MESH"||name=="APEX_LAKESIDE_WEST_MESH"||name=="APEX_VISIBLE_INNER_COURSE_WALL";
  }
  static bool desertDamBarrierName(const std::string& name){
   return name=="APEX_DAM_CREST_PARAPETS"||name=="APEX_DAM_GUARD_TRANSITIONS";
@@ -31,6 +32,9 @@ struct CourseBoundarySafety {
    for(auto&t:scene.triangles){
     if(!hidden.empty()&&hidden[size_t(&t-scene.triangles.data())])continue;
     std::string n=scene.names[t.object];
+    if(authoredKind==4&&n!="KAZE_SAFETY_WALL"&&n!="KAZE_BRIDGE_RAIL")continue;
+    if(authoredKind==6&&n!="ARMCO"&&n!="WIRE_MESH"&&n!="CONCRETE_WALL"
+        &&n!="FENCE_POST"&&n!="FENCE_WIRE"&&n!="CHICANE_PARK_TYRES")continue;
     if(authoredKind==0&&!beginnerBarrierName(n))continue;
     if(authoredKind==1&&!desertDamBarrierName(n))continue;
     for(auto&c:n)c=char(std::toupper(static_cast<unsigned char>(c)));
@@ -43,7 +47,7 @@ struct CourseBoundarySafety {
     int x0=int(std::floor(std::min({a.x,b.x,c.x})/8)),x1=int(std::floor(std::max({a.x,b.x,c.x})/8));
     int z0=int(std::floor(std::min({a.z,b.z,c.z})/8)),z1=int(std::floor(std::max({a.z,b.z,c.z})/8));
     size_t index=faces.size();faces.push_back(t);tyres.push_back(tyre);
-    steel.push_back(n=="APEX_DAM_GUARD_TRANSITIONS"||(n.starts_with("APEX_AUTHORED_GUARDRAIL_")&&!tyre&&n.find("CONCRETE")==std::string::npos));
+    steel.push_back(n=="ARMCO"||n=="KAZE_BRIDGE_RAIL"||n.find("MESH")!=std::string::npos||n=="APEX_DAM_GUARD_TRANSITIONS"||(n.starts_with("APEX_AUTHORED_GUARDRAIL_")&&!tyre&&n.find("CONCRETE")==std::string::npos));
     for(int x=x0;x<=x1;x++)for(int z=z0;z<=z1;z++)cells[{x,z}].push_back(index);
    }
   }
@@ -98,6 +102,7 @@ struct CourseBoundarySafety {
       if(*std::min_element(along.begin(),along.end())>0||*std::max_element(along.begin(),along.end())<0)continue;
       // Intersect the mesh with the cross-section. Check the face against
       // local ground, since the verge can sit above or below the asphalt.
+      double low=1e9,high=-1e9,nearD=outer,farD=0;
       for(int j=0;j<3;j++){
        int k=(j+1)%3;
        if((along[j]<0)==(along[k]<0)&&along[j]!=0&&along[k]!=0)continue;
@@ -110,26 +115,33 @@ struct CourseBoundarySafety {
        // rises above the banked road. Both belong to the same boundary.
        double minimumHeight=t.kind==1&&barriers.steel[index]?-.45:.12;
        double maximumHeight=t.kind==1?1.6:1.45;
+       low=std::min(low,height);high=std::max(high,height);
+       nearD=std::min(nearD,d);farD=std::max(farD,d);
        if(height>=minimumHeight&&height<=maximumHeight){closest=d;tyre=barriers.tyres[index];steel=barriers.steel[index];}
+      }
+      // A tall vertical mesh can straddle the entire car without an edge at body height.
+      if(low<.12&&high>1.45&&farD-nearD<.25&&nearD<closest){
+       closest=nearD;tyre=barriers.tyres[index];steel=barriers.steel[index];
       }
      }
     }
+   if(t.kind==4&&closest>t.boundaryEdge(s,side)+.5)continue;
    if(closest<outer)edges[i][side>0]={closest,tyre,steel};
   }
   // Ignore the small spaces between adjacent stacks. The tyre wall must
   // remain solid there, but actual openings at the ends stay open.
   for(int side=0;side<2;side++){
-   size_t previous=0;while(previous<count&&!edges[previous][side].tyre)previous++;
+   size_t previous=0;while(previous<count&&!edges[previous][side].distance)previous++;
    if(previous==count)continue;
    size_t first=previous;
    for(size_t i=first+1;i<=first+count;i++){
     auto& next=edges[i%count][side];
     if(next.distance==0)continue;
     auto a=edges[previous%count][side];
-    if(a.tyre&&next.tyre&&i-previous>1&&(i-previous)*t.size/count<=2
+    if(a.tyre==next.tyre&&i-previous>1&&(i-previous)*t.size/count<=(a.tyre?2.:.76)
         &&std::abs(a.distance-next.distance)<1.5){
      for(size_t j=previous+1;j<i;j++)
-      edges[j%count][side]={a.distance+(next.distance-a.distance)*(j-previous)/(i-previous),true};
+      edges[j%count][side]={a.distance+(next.distance-a.distance)*(j-previous)/(i-previous),a.tyre,a.steel};
     }
     previous=i;
    }
@@ -195,11 +207,12 @@ struct CourseBoundarySafety {
   Vec a=p-forward*(length/2)-right*(width/2),b=a+forward*length,c=b+right*width,d=a+right*width,h{0,height,0};
   quad(a,b,b+h,a+h,color,material);quad(b,c,c+h,b+h,color,material);quad(c,d,d+h,c+h,color,material);quad(d,a,a+h,d+h,color,material);quad(a+h,b+h,c+h,d+h,color,material);quad(d,c,b,a,color,material);
  }
+ size_t rearStacks=0;
  void prepare(const Track&t,const CourseScene&scene,const GroundSurfaceMap&ground){
   authoredGuardrails=t.kind==0&&std::any_of(scene.triangles.begin(),scene.triangles.end(),[&](const auto& triangle){
    return scene.names[triangle.object].starts_with("APEX_AUTHORED_GUARDRAIL_");
   });
-  sections.clear();triangles.clear();nearTriangles.clear();hiddenTriangles.assign(scene.triangles.size(),false);if(!scene.present)return;
+  rearStacks=0;sections.clear();triangles.clear();nearTriangles.clear();hiddenTriangles.assign(scene.triangles.size(),false);if(!scene.present)return;
   if(t.kind==6&&!Track::authored[6].limits.empty()){authoredGuardrails=true;return;}
   auto markNear=[&](size_t first){for(;first<triangles.size();++first)nearTriangles.push_back(first);};
   // One barrier family per interval. Reuse an original tyre's geometry as the
@@ -332,6 +345,13 @@ struct CourseBoundarySafety {
    int steps=std::max(1,int(std::ceil((end-start)/.5)));for(int j=0;j<=steps;j++){double at=start+(end-start)*j/steps;Vec p=base(t,ground,at,side,radius);double length=path.empty()?0:dist.back()+std::hypot(p.x-path.back().x,p.z-path.back().z);path.push_back(p);dist.push_back(length);along.push_back(at);}
    double total=dist.back();int stacks=std::max(1,int(std::ceil(total/(radius*1.96))));size_t cursor=1;
    for(int stack=0;stack<stacks;stack++){double atDistance=total*(stack+.5)/stacks;while(cursor+1<dist.size()&&dist[cursor]<atDistance)cursor++;double f=clamp((atDistance-dist[cursor-1])/std::max(1e-8,dist[cursor]-dist[cursor-1]),0,1);Vec centre=path[cursor-1]*(1-f)+path[cursor]*f;double at=along[cursor-1]*(1-f)+along[cursor]*f;
+    // The desert fence and the runoff wall share the same contact line.
+    // Omit the tyre shell entirely when the post line is in front of its centre.
+    if(t.kind==1&&Track::intermediateDesert&&t.fencePanel(int(std::floor((at-Track::fenceStart)/4)))){
+     auto road=t.at(at);
+     double offset=side*dot(centre-road.p,{std::cos(road.yaw),0,-std::sin(road.yaw)});
+     if(offset>=Track::fenceOffset){++rearStacks;continue;}
+    }
     Vec xAxis{1,0,0},yAxis{0,1,0},zAxis{0,0,1};bool fitted=t.kind==2&&ground.intermediateRoadsideSupport;
     double bottom=simpleTyre?.02:0;
     if(fitted){
@@ -347,7 +367,7 @@ struct CourseBoundarySafety {
      centre.y+=lift+.012;
     }
     std::array<float,3>paint=int(at/7)%3==0?std::array<float,3>{.075f,.085f,.095f}:int(at/7)%2?std::array<float,3>{.70f,.075f,.045f}:std::array<float,3>{.87f,.88f,.80f};
-#if defined(APEX_IOS)
+#if defined(APEX_IOS) || defined(_WIN32)
     if(t.kind==1){
      // One continuous shell for all three tiers of rubber. The cap fan
      // starts at the axle so the renderer can recover radial coordinates.

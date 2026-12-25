@@ -40,7 +40,14 @@ struct Track {
     struct BarrierFace {double distance=0;bool tyre=false,steel=false;};
     inline static std::vector<std::array<BarrierFace,2>> beginnerBarrierFaces;
     inline static std::vector<std::array<BarrierFace,2>> desertDamBarrierFaces;
+    inline static std::vector<std::array<BarrierFace,2>> kazeFaces,clubFaces;
     BarrierFace authoredBarrier(double s,int side)const{
+        auto base=baseBarrier(s,side);
+        if(kind!=4&&kind!=6)return base;
+        auto face=sampleFace(kind==4?kazeFaces:clubFaces,s,side);
+        return face.distance>0&&(!base.distance||face.distance<base.distance)?face:base;
+    }
+    BarrierFace baseBarrier(double s,int side)const{
         if(kind==6&&!authored[6].limits.empty()){
             const auto& rows=authored[6].limits;
             double u=std::fmod(s/size+100.,1.)*rows.size();
@@ -50,6 +57,9 @@ struct Track {
         }
         if(kind!=0&&kind!=1)return {};
         const auto& rows=kind==0?beginnerBarrierFaces:desertDamBarrierFaces;
+        return sampleFace(rows,s,side);
+    }
+    BarrierFace sampleFace(const std::vector<std::array<BarrierFace,2>>& rows,double s,int side)const{
         if(rows.empty())return {};
         double station=std::fmod(s/size+100.,1.)*rows.size();
         size_t i=size_t(station)%rows.size(),j=(i+1)%rows.size();
@@ -454,6 +464,7 @@ struct Track {
     // Original beginner scenery: tyre walls only surround gentle escape areas.
     // Steep grass keeps the existing soft course envelope, without a hidden wall.
     bool tyreCushion(double s,int side)const{
+        if((kind==6||kind==4)&&authoredBarrier(s,side).tyre)return true;
         if(kind==0&&!beginnerBarrierFaces.empty())return authoredBarrier(s,side).tyre;
         if(kind==2&&!suzukaSandTyres.empty())return sandProfile(s,side,true)>.999;
         if(runoffExtra(s,side)<=.05)return false;
@@ -510,7 +521,21 @@ struct Track {
         double blend=std::max(0.,1.5-std::abs(a-b));
         return std::max(a,b)+blend*blend/6.;
     }
+    static constexpr int fenceStart=680,fencePanels=38;
+    static constexpr double fenceOffset=11.7;
+    bool fencePanel(int i)const{
+        double s=fenceStart+4*i;
+        return i>=0&&i<fencePanels&&!bridge(s)&&!bridge(s+4);
+    }
     double boundaryEdge(double s,int side)const{
+        double edge=unfencedEdge(s,side);
+        if(kind==1&&intermediateDesert&&edge>fenceOffset-.055){
+            double along=std::fmod(s+size,size)-fenceStart;
+            if(fencePanel(int(std::floor(along/4))))return fenceOffset-.055;
+        }
+        return edge;
+    }
+    double unfencedEdge(double s,int side)const{
         if(auto face=authoredBarrier(s,side);face.distance>0)return face.distance;
         if(kind==2&&!suzukaSandLimits.empty())return sandProfile(s,side);
         if(side>0)if(const double outer=pitGuideOuter(s);outer>0)return outer-.16;
@@ -654,7 +679,8 @@ struct Race {
     bool party=false;
     int partyField=20;
     bool nonContact=false;
-    int fieldSize()const{return party?partyField:16;}
+    bool humanField=false;
+    int fieldSize()const{return humanField?players:party?partyField:16;}
     // Local APEX transmission. Commands are consumed once at the next vehicle tick.
     std::array<bool,4> manual{};
     std::array<int,4> shiftRequest{};
@@ -749,7 +775,7 @@ struct Race {
     bool checkpointTimeLimit=true;
     void reset(int lapCount,int playerCount=1,bool timed=true){
         manual={};shiftRequest={};
-        party=false;partyField=20;nonContact=false;checkpointTimeLimit=timed;
+        humanField=false;party=false;partyField=20;nonContact=false;checkpointTimeLimit=timed;
         stoppedRecovery={};opponentBattle={};opponentCornerEnvelope={};
         impactCount=0;touching={};bodyTouching={};nextImpact={};nextBodyImpact={};
         players=std::clamp(playerCount,1,4);drivers={};
@@ -1195,7 +1221,7 @@ struct Race {
                 double cornerLimit=track.boundaryEdge(c.s+along,barrierSide)-barrierSide*lateral-.02;
                 if(cornerLimit<limit){limit=cornerLimit;contactStation=c.s+along;}
             }
-            if(track.kind==0&&!Track::beginnerBarrierFaces.empty()){
+            if(contactStation!=c.s&&(track.boundaryHasBarrier(contactStation,barrierSide)||barrierSide*c.d<=edge-extent-.02)){
                 cushion=track.tyreCushion(contactStation,barrierSide);
                 barrier=cushion||track.boundaryHasBarrier(contactStation,barrierSide);
                 edge=track.boundaryEdge(contactStation,barrierSide);
